@@ -13,13 +13,20 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Mapping, Sequence
+from typing import Iterator, Mapping, Sequence, TextIO
 
 from switch import ConnInfo, DEFAULT_SWITCH_BANDWIDTH, OXC, Switch
-from task import DEFAULT_FRAME_NODE_MODULUS, InferenceTask, PoolKind
+from task import (
+    DEFAULT_FRAME_NODE_MODULUS,
+    InferenceTask,
+    InstanceTimeMode,
+    PoolKind,
+    max_limit_instance_time_s,
+)
 
 BANDWIDTH_UNIT = 10
 SWITCH_CARD_PORT_END = 512
+ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
 DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
 
@@ -122,6 +129,45 @@ def resolve_task_dir(task_name: str) -> Path:
 def resolve_task_config_path(task_name: str) -> Path:
     """解析用例目录下的 task_config.json: {cwd}/{task_name}/task_config.json."""
     return resolve_task_dir(task_name) / "task_config.json"
+
+
+def algorithm_output_filename(mode: str, t_mode: str) -> str:
+    """算法输出文件名: algorithm_output_{mode}_{t_mode}.txt."""
+    if mode not in ("oxc", "uniform"):
+        raise ValueError(f"mode must be 'oxc' or 'uniform', got {mode!r}")
+    if t_mode not in ("actual", "limit"):
+        raise ValueError(f"t_mode must be 'actual' or 'limit', got {t_mode!r}")
+    return f"{ALGORITHM_OUTPUT_BASENAME}_{mode}_{t_mode}.txt"
+
+
+def resolve_algorithm_output_path(task_name: str, mode: str, t_mode: str) -> Path:
+    """算法运行输出文件: {cwd}/{task_name}/algorithm_output_{mode}_{t_mode}.txt."""
+    return resolve_task_dir(task_name) / algorithm_output_filename(mode, t_mode)
+
+
+class AlgorithmRunOutput:
+    """算法运行日志;写入用例目录下的 algorithm_output_{mode}_{t_mode}.txt."""
+
+    __slots__ = ("path", "_file")
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._file: TextIO | None = None
+
+    def __enter__(self) -> AlgorithmRunOutput:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = self.path.open("w", encoding="utf-8")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def write_line(self, text: str = "") -> None:
+        if self._file is None:
+            raise RuntimeError("AlgorithmRunOutput is not open")
+        print(text, file=self._file)
 
 
 def load_task_config(path: Path) -> dict:
@@ -230,6 +276,38 @@ def _normalize_frame_pair(frame_id_a: int, frame_id_b: int) -> tuple[int, int]:
     return (
         (frame_id_a, frame_id_b) if frame_id_a < frame_id_b else (frame_id_b, frame_id_a)
     )
+
+
+def format_frame_link_count_matrix(
+    frame_ids: Sequence[int],
+    links_by_pair: Mapping[tuple[int, int], int],
+) -> str:
+    """框间连接数矩阵:第 i 行第 j 列为 frame_ids[i] 与 frame_ids[j] 之间的连接数."""
+    n = len(frame_ids)
+    matrix = [[0] * n for _ in range(n)]
+    for i, fa in enumerate(frame_ids):
+        for j, fb in enumerate(frame_ids):
+            if fa == fb:
+                continue
+            pair = (fa, fb) if fa < fb else (fb, fa)
+            matrix[i][j] = links_by_pair.get(pair, 0)
+
+    widths = [len(str(fid)) for fid in frame_ids]
+    widths.extend(len(str(matrix[i][j])) for i in range(n) for j in range(n))
+    col_width = max(widths) if widths else 1
+    gap = " "
+
+    def cell(text: str | int) -> str:
+        return f"{text:>{col_width}}"
+
+    header = cell("") + gap + gap.join(cell(fid) for fid in frame_ids)
+    lines = [
+        "框间内部物理连接数矩阵 (行=框i, 列=框j):",
+        header,
+    ]
+    for i, fa in enumerate(frame_ids):
+        lines.append(cell(fa) + gap + gap.join(cell(matrix[i][j]) for j in range(n)))
+    return "\n".join(lines)
 
 
 def uniform_max_links_per_frame_pair(
@@ -389,6 +467,8 @@ class Topology:
     oxcs: dict[int, OXC] = field(default_factory=dict)
     tasks: dict[str, InferenceTask] = field(default_factory=dict)
     link_allocation_top_k: int = 10
+    instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
+    run_output: AlgorithmRunOutput | None = field(default=None, repr=False, compare=False)
     link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(init=False)
 
     def __post_init__(self) -> None:
@@ -409,6 +489,10 @@ class Topology:
         self.link_bandwidth_allocations = LinkBandwidthAllocationQueue(
             self.link_allocation_top_k
         )
+
+    def _write_run_output(self, text: str = "") -> None:
+        if self.run_output is not None:
+            self.run_output.write_line(text)
 
     def add_frame(self, frame: Frame) -> None:
         """注册一框;frame_id 已存在则抛错."""
@@ -449,6 +533,18 @@ class Topology:
     def iter_tasks(self) -> Iterator[InferenceTask]:
         for name in sorted(self.tasks):
             yield self.tasks[name]
+
+    def _fixed_limit_instance_time_s(self) -> float:
+        """LIMIT 模式:全部实例 ttft_limit + tbt_limit*(output_tokens-1) 的最大值."""
+        return max_limit_instance_time_s(self.iter_tasks())
+
+    def _marginal_benefit_time_kwargs(self) -> dict[str, object]:
+        if self.instance_time_mode is InstanceTimeMode.LIMIT:
+            return {
+                "instance_time_mode": InstanceTimeMode.LIMIT,
+                "fixed_instance_time_s": self._fixed_limit_instance_time_s(),
+            }
+        return {"instance_time_mode": InstanceTimeMode.ACTUAL}
 
     def _snapshot_task_bandwidths(
         self,
@@ -505,16 +601,28 @@ class Topology:
         拓扑内全部任务的理论有效 TPS(用于单链路分配前后对比).
 
         sum(各 task 的 Nr) / max(各 task 的 t);无任务或 max(t)<=0 时返回 0.
+        t 由 instance_time_mode 决定: ACTUAL 取实时延迟,LIMIT 取全实例门限时间最大值.
         frame_id_a/b 保留供调用方标识链路上下文,不参与聚合范围.
         """
+        time_kwargs = self._marginal_benefit_time_kwargs()
         sum_nr = 0.0
-        max_t = 0.0
-        for task in self.iter_tasks():
-            nr, t = task.compute_bandwidth_growth_marginal_benefit(
-                task.bandwidth_by_ordered_pool_pair
-            )
-            sum_nr += nr
-            max_t = max(max_t, t)
+        if self.instance_time_mode is InstanceTimeMode.LIMIT:
+            max_t = self._fixed_limit_instance_time_s()
+            for task in self.iter_tasks():
+                nr, _ = task.compute_bandwidth_growth_marginal_benefit(
+                    task.bandwidth_by_ordered_pool_pair,
+                    **time_kwargs,
+                )
+                sum_nr += nr
+        else:
+            max_t = 0.0
+            for task in self.iter_tasks():
+                nr, t = task.compute_bandwidth_growth_marginal_benefit(
+                    task.bandwidth_by_ordered_pool_pair,
+                    **time_kwargs,
+                )
+                sum_nr += nr
+                max_t = max(max_t, t)
         if max_t <= 0.0 or not math.isfinite(max_t):
             return 0.0
         return sum_nr / max_t
@@ -644,7 +752,8 @@ class Topology:
         ``BANDWIDTH_UNIT`` 单元);仅预处理在首条逻辑链上显式传入非 0 值.
 
         总边际效益 = (分配后理论有效 TPS - 分配前理论有效 TPS) / 总分配带宽;
-        理论有效 TPS = sum(全部 task 的 Nr) / max(全部 task 的 t).
+        理论有效 TPS = sum(全部 task 的 Nr) / max(全部 task 的 t);
+        t 的模式由 Topology.instance_time_mode 控制.
         """
         if unit_bandwidth <= 0.0:
             return LinkBandwidthAllocation(
@@ -657,6 +766,7 @@ class Topology:
             )
 
         assignments: list[BandwidthUnitAssignment] = []
+        time_kwargs = self._marginal_benefit_time_kwargs()
         before_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
 
         for unit_index in range(reserved_units, BANDWIDTH_UNIT):
@@ -669,7 +779,10 @@ class Topology:
                 if not (a2b.applies or b2a.applies):
                     continue
                 effect = infer_task.get_conn_effect(
-                    frame_id_a, frame_id_b, unit_bandwidth
+                    frame_id_a,
+                    frame_id_b,
+                    unit_bandwidth,
+                    **time_kwargs,
                 )
                 if effect > unit_marginal_benefit:
                     unit_marginal_benefit = effect
@@ -692,9 +805,7 @@ class Topology:
         after_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
         total_allocated_bandwidth = len(assignments) * unit_bandwidth
         if total_allocated_bandwidth > 0.0:
-            total_marginal_benefit = (
-                after_tps - before_tps
-            ) / total_allocated_bandwidth
+            total_marginal_benefit = (after_tps - before_tps) / total_allocated_bandwidth
         else:
             total_marginal_benefit = 0.0
 
@@ -760,8 +871,11 @@ class Topology:
         self._commit_link_allocation(oxc, top_allocation)
         for task in self.iter_tasks():
             ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
-            print(
-                f"oxc = {oxc.oxc_id} frame_a = {top_allocation.frame_id_a} frame_b = {top_allocation.frame_id_b} ttft = {ttft.total_s()} tbt = {tbt.total_s()}"
+            self._write_run_output(
+                f"task = {task.name} oxc = {oxc.oxc_id} "
+                f"frame_a = {top_allocation.frame_id_a} "
+                f"frame_b = {top_allocation.frame_id_b} "
+                f"ttft = {ttft.total_s()} tbt = {tbt.total_s()}"
             )
         return top_allocation
 
@@ -971,9 +1085,6 @@ class Topology:
         )
 
 
-
-
-
 def run_oxc_inter_frame_connection(topo: Topology) -> None:
     """按 Topology.oxc 在 OXC 上贪心迭代建内部链并分摊带宽."""
     topo.oxc()
@@ -1002,12 +1113,6 @@ _OXC_ATTACHMENT_RE = re.compile(
     r"switch_id=(\d+)\s+switch_port=(\d+)-(\d+)"
 )
 _TOPOLOGY_LINKS_FILENAME_RE = re.compile(r"topology_links_frames(\d+)_cards(\d+)\.txt$")
-
-
-
-
-
-
 
 
 def build_topology_from_builder(
@@ -1206,9 +1311,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SDT 推理池化:拓扑与框间建链")
     parser.add_argument(
         "--task-name",
-        default="four_frame_pakf",
+        required=True,
         metavar="NAME",
-        help="用例目录名;读取 {cwd}/{NAME}/task_config.json(默认 four_frame_pakf)",
+        help="用例目录名(必填);读取 {cwd}/{NAME}/task_config.json",
     )
     parser.add_argument(
         "--mode",
@@ -1216,8 +1321,21 @@ def main() -> None:
         default="uniform",
         help="框间建链策略: oxc 贪心迭代, uniform 每框对连接数有上限",
     )
+    parser.add_argument(
+        "--t-mode",
+        choices=("actual", "limit"),
+        default="actual",
+        help=(
+            "实例时间 t: actual 用实时 TTFT/TBT; "
+            "limit 用全实例 ttft_limit+tbt_limit*(output_tokens-1) 的最大值"
+        ),
+    )
     args = parser.parse_args()
 
+    task_dir = resolve_task_dir(args.task_name)
+    output_path = resolve_algorithm_output_path(
+        args.task_name, args.mode, args.t_mode
+    )
     config_path = resolve_task_config_path(args.task_name)
     if not config_path.is_file():
         raise FileNotFoundError(
@@ -1226,46 +1344,52 @@ def main() -> None:
         )
     config = load_task_config(config_path)
 
-    topo, topology_path, num_frames, cards_per_frame = build_topology_from_task_config(
-        config,
-        output_dir=resolve_task_dir(args.task_name),
-    )
-    print(f"拓扑已生成并写入: {topology_path.resolve()}")
-
-    for entry in iter_task_entries(config):
-        task = build_task_from_entry(entry)
-        topo.add_task(task)
-        # print_inference_task_summary(task, entry)
-    print(
-        f"=== inter-frame: {args.mode} "
-        f"(task={args.task_name}, frames={num_frames}, "
-        f"cards_per_frame={cards_per_frame}) ==="
-    )
-    if args.mode == "oxc":
-        run_oxc_inter_frame_connection(topo)
-    else:
-        run_uniform_inter_frame_connection(topo)
-    n_links = sum(sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs())
-    print(f"OXC 内部物理连接总数: {n_links}")
-    links_by_pair = topo._count_inter_frame_links_by_pair()
-    frame_ids = sorted(topo.frames)
-    print("框对内部物理连接数:")
-    for i, fa in enumerate(frame_ids):
-        for fb in frame_ids[i + 1 :]:
-            print(f"  ({fa}, {fb}): {links_by_pair.get((fa, fb), 0)}")
-
-    tps_result = topo.compute_effective_tps()
-    print(
-        f"有效 TPS: {tps_result.effective_tps:.6g} "
-        f"(satisfying_tokens={tps_result.satisfying_tokens}, "
-        f"max_instance_time_s={tps_result.max_instance_time_s:.6g})"
-    )
-    for detail in tps_result.task_details:
-        print(
-            f"  task {detail.task_name!r}: ttft={detail.ttft_s:.6g}s, "
-            f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
-            f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
+    with AlgorithmRunOutput(output_path) as run_output:
+        topo, topology_path, num_frames, cards_per_frame = build_topology_from_task_config(
+            config,
+            output_dir=task_dir,
         )
+        topo.run_output = run_output
+        run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
+
+        for entry in iter_task_entries(config):
+            task = build_task_from_entry(entry)
+            topo.add_task(task)
+            # print_inference_task_summary(task, entry)
+        topo.instance_time_mode = (
+            InstanceTimeMode.LIMIT if args.t_mode == "limit" else InstanceTimeMode.ACTUAL
+        )
+        run_output.write_line(
+            f"=== inter-frame: {args.mode} "
+            f"(task={args.task_name}, frames={num_frames}, "
+            f"cards_per_frame={cards_per_frame}, t_mode={args.t_mode}) ==="
+        )
+        if args.mode == "oxc":
+            run_oxc_inter_frame_connection(topo)
+        else:
+            run_uniform_inter_frame_connection(topo)
+        n_links = sum(
+            sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs()
+        )
+        run_output.write_line(f"OXC 内部物理连接总数: {n_links}")
+        links_by_pair = topo._count_inter_frame_links_by_pair()
+        frame_ids = sorted(topo.frames)
+        for line in format_frame_link_count_matrix(frame_ids, links_by_pair).splitlines():
+            run_output.write_line(line)
+
+        tps_result = topo.compute_effective_tps()
+        run_output.write_line(
+            f"有效 TPS: {tps_result.effective_tps:.6g} "
+            f"(satisfying_tokens={tps_result.satisfying_tokens}, "
+            f"max_instance_time_s={tps_result.max_instance_time_s:.6g})"
+        )
+        for detail in tps_result.task_details:
+            run_output.write_line(
+                f"  task {detail.task_name!r}: ttft={detail.ttft_s:.6g}s, "
+                f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
+                f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
+            )
+        run_output.write_line(f"算法输出文件: {output_path.resolve()}")
 
 
 if __name__ == "__main__":

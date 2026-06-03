@@ -8,12 +8,38 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from enum import Enum
+from typing import Iterable, Mapping, Sequence
 
 # sigmoid 标定:y = 1/ln((1-a)/a),默认 a=0.1
 DEFAULT_LOGIT_A: float = 0.1
 DEFAULT_LOGIT_DENOM_SCALE: float = 0.08
 DEFAULT_FRAME_NODE_MODULUS: int = 64
+
+
+class InstanceTimeMode(Enum):
+    """实例时间 t 的计算模式."""
+
+    ACTUAL = "actual"
+    LIMIT = "limit"
+
+
+def limit_instance_time_s(task: InferenceTask) -> float:
+    """单实例门限时间: ttft_limit_s + tbt_limit_s * (output_tokens - 1)."""
+    if task.ttft_limit_s is None or task.tbt_limit_s is None:
+        raise ValueError("ttft_limit_s and tbt_limit_s must be set")
+    if task.output_tokens is None:
+        raise ValueError("output_tokens must be set")
+    decode_steps = max(0, task.output_tokens - 1)
+    return task.ttft_limit_s + task.tbt_limit_s * decode_steps
+
+
+def max_limit_instance_time_s(tasks: Iterable[InferenceTask]) -> float:
+    """全部实例 limit_instance_time_s 的最大值;无任务时返回 0."""
+    max_t = 0.0
+    for task in tasks:
+        max_t = max(max_t, limit_instance_time_s(task))
+    return max_t
 
 
 class PoolKind:
@@ -461,13 +487,17 @@ class InferenceTask:
         bandwidth_by_ordered_pool_pair: Mapping[
             tuple[str, str], Mapping[tuple[int, int], float]
         ],
+        *,
+        instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
+        fixed_instance_time_s: float | None = None,
     ) -> tuple[float, float]:
         """
         带宽增长边际效益的分子与分母.
 
         返回 (Nr, t):
         - Nr = output_tokens * batch_size * sigmoid_ttft * sigmoid_tbt
-        - t = ttft + (output_tokens - 1) * tbt(秒)
+        - t: ACTUAL 模式下为 ttft + (output_tokens - 1) * tbt(秒);
+          LIMIT 模式下为 fixed_instance_time_s(全实例门限时间的最大值).
         原边际效益为 Nr / t.
         """
         if self.ttft_limit_s is None or self.tbt_limit_s is None:
@@ -485,7 +515,15 @@ class InferenceTask:
             raise ValueError(f"TBT must be positive, got {tbt_s}")
         gamma_r = self.output_tokens * self.batch_size
         nr = gamma_r * next_sigmod_ttft * next_sigmod_tbt
-        t = tbt_s * (self.output_tokens - 1) + ttft_s
+        if instance_time_mode is InstanceTimeMode.LIMIT:
+            if fixed_instance_time_s is None or fixed_instance_time_s <= 0.0:
+                raise ValueError(
+                    "fixed_instance_time_s must be positive when "
+                    "instance_time_mode is LIMIT"
+                )
+            t = fixed_instance_time_s
+        else:
+            t = tbt_s * (self.output_tokens - 1) + ttft_s
         return nr, t
 
     def check_conn_effect(self, frame_id_a: int, frame_id_b: int) -> ConnEffectCheck:
@@ -512,17 +550,26 @@ class InferenceTask:
         frame_id_a: int,
         frame_id_b: int,
         bandwidth: float | int,
+        *,
+        instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
+        fixed_instance_time_s: float | None = None,
     ) -> float:
         """两框间给定带宽增量下的边际收益."""
         assert bandwidth > 0.0
         updated_bandwidth = self._bandwidth_after_link_bandwidth_share(
             frame_id_a, frame_id_b, float(bandwidth)
         )
+        time_kwargs = {
+            "instance_time_mode": instance_time_mode,
+            "fixed_instance_time_s": fixed_instance_time_s,
+        }
         current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
-            self.bandwidth_by_ordered_pool_pair
+            self.bandwidth_by_ordered_pool_pair,
+            **time_kwargs,
         )
         updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
-            updated_bandwidth
+            updated_bandwidth,
+            **time_kwargs,
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t
