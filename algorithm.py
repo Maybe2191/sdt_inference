@@ -352,13 +352,14 @@ def _normalize_tasks(
 
 @dataclass(frozen=True)
 class BandwidthUnitAssignment:
-    """单个带宽单元的贪心分配记录."""
+    """单条有序框边上的带宽单元分配(实例×通信阶段独占)."""
 
     unit_index: int
     task_name: str
+    pool_pair: tuple[str, str]
+    directed_from: int
+    directed_to: int
     marginal_effect: float
-    frame_id_a: int
-    frame_id_b: int
 
 
 @dataclass(frozen=True)
@@ -576,23 +577,112 @@ class Topology:
     def _collect_traffic_frame_pairs(self) -> set[tuple[int, int]]:
         """所有任务 data_volume 上存在正流量的无向框对."""
         pairs: set[tuple[int, int]] = set()
-        for task in self.iter_tasks():
-            for inner in task.data_volume_by_ordered_pool_pair.values():
-                for (fa, fb), dv in inner.items():
-                    if fa != fb and float(dv) > 0.0:
-                        pairs.add(_normalize_frame_pair(fa, fb))
+        for directed_from, directed_to in self._collect_traffic_directed_frame_edges():
+            pairs.add(_normalize_frame_pair(directed_from, directed_to))
         return pairs
 
-    def _tasks_with_traffic_on_link(
-        self, frame_id_a: int, frame_id_b: int
+    def _collect_traffic_directed_frame_edges(self) -> set[tuple[int, int]]:
+        """所有任务 data_volume 上存在正流量的有向框边."""
+        edges: set[tuple[int, int]] = set()
+        for task in self.iter_tasks():
+            for inner in task.data_volume_by_ordered_pool_pair.values():
+                for (directed_from, directed_to), dv in inner.items():
+                    if (
+                        directed_from != directed_to
+                        and float(dv) > 0.0
+                    ):
+                        edges.add((directed_from, directed_to))
+        return edges
+
+    def _tasks_with_traffic_on_directed_edge(
+        self, directed_from: int, directed_to: int
     ) -> list[InferenceTask]:
         involved: list[InferenceTask] = []
         for task in self.iter_tasks():
-            if task.check_conn_effect(frame_id_a, frame_id_b).applies or (
-                task.check_conn_effect(frame_id_b, frame_id_a).applies
+            if task.pool_pairs_with_traffic_on_directed_edge(
+                directed_from, directed_to
             ):
                 involved.append(task)
         return involved
+
+    @staticmethod
+    def _next_free_unit_index_for_directed_edge(
+        skip_by_unit: Mapping[int, frozenset[tuple[int, int]]],
+        directed_from: int,
+        directed_to: int,
+    ) -> int:
+        """物理链路上该有向边下一个可用的 unit_index;满则返回 BANDWIDTH_UNIT."""
+        for unit_index in range(BANDWIDTH_UNIT):
+            if (directed_from, directed_to) not in skip_by_unit.get(
+                unit_index, frozenset()
+            ):
+                return unit_index
+        return BANDWIDTH_UNIT
+
+    def _apply_baseline_directed_traffic_allocation(
+        self,
+    ) -> dict[tuple[int, int], dict[int, frozenset[tuple[int, int]]]]:
+        """
+        对每个有流量的有向框边,为每条相关用例的每个通信阶段各分配一个带宽单元.
+
+        返回各无向物理链路上已占用的 unit_index -> 有序框边 映射,供后续贪心跳过.
+        """
+        physical_skips: dict[tuple[int, int], dict[int, set[tuple[int, int]]]] = {}
+
+        for directed_from, directed_to in sorted(
+            self._collect_traffic_directed_frame_edges()
+        ):
+            physical = _normalize_frame_pair(directed_from, directed_to)
+            unit_bw = self._unit_bandwidth_for_frame(physical[0])
+            if unit_bw <= 0.0:
+                raise ValueError(
+                    f"unit bandwidth must be positive for directed traffic "
+                    f"({directed_from} -> {directed_to}), got {unit_bw}"
+                )
+
+            skip_sets = physical_skips.setdefault(physical, {})
+            frozen_skips = {
+                unit_index: frozenset(edges)
+                for unit_index, edges in skip_sets.items()
+            }
+
+            for task in sorted(
+                self._tasks_with_traffic_on_directed_edge(
+                    directed_from, directed_to
+                ),
+                key=lambda infer_task: infer_task.name,
+            ):
+                pool_pairs = task.pool_pairs_with_traffic_on_directed_edge(
+                    directed_from, directed_to
+                )
+                for pool_od in sorted(pool_pairs):
+                    unit_index = self._next_free_unit_index_for_directed_edge(
+                        frozen_skips, directed_from, directed_to
+                    )
+                    if unit_index >= BANDWIDTH_UNIT:
+                        raise ValueError(
+                            f"baseline bandwidth allocation exhausted on directed "
+                            f"edge ({directed_from} -> {directed_to}): "
+                            f"task {task.name!r} stage {pool_od} needs a unit but "
+                            f"physical link {physical} already uses all "
+                            f"{BANDWIDTH_UNIT} directional slots on this edge"
+                        )
+
+                    task.apply_directed_stage_bandwidth(
+                        directed_from, directed_to, pool_od, unit_bw
+                    )
+                    skip_sets.setdefault(unit_index, set()).add(
+                        (directed_from, directed_to)
+                    )
+                    frozen_skips[unit_index] = frozenset(skip_sets[unit_index])
+
+        return {
+            physical: {
+                unit_index: frozenset(edges)
+                for unit_index, edges in skip_sets.items()
+            }
+            for physical, skip_sets in physical_skips.items()
+        }
 
     def _compute_link_theoretical_effective_tps(
         self, frame_id_a: int, frame_id_b: int
@@ -629,13 +719,12 @@ class Topology:
 
     def preprocess_traffic_links(self) -> None:
         """
-        预处理:对有实例流量的框对,每个相关任务先 apply 一个带宽单元,
-        再对剩余带宽单元做贪心分配,并按 oxc 同款逻辑在 OXC 上建链,
-        直到 links 中全部框对都连完.
-        分两阶段:先遍历全部有流量框对完成首轮 1 单元分配,再统一贪心建链.
+        预处理:先对有流量的每个有向框边、每条相关用例的每个通信阶段各分配
+        一个带宽单元;再对涉及链路的剩余带宽单元按边际效益贪心建链.
         """
+        skip_by_physical = self._apply_baseline_directed_traffic_allocation()
         traffic_pairs = sorted(self._collect_traffic_frame_pairs())
-        links: list[tuple[int, int, float, list[InferenceTask]]] = []
+        links: list[tuple[int, int, float, dict[int, frozenset[tuple[int, int]]]]] = []
 
         for fa, fb in traffic_pairs:
             unit_bw = self._unit_bandwidth_for_frame(fa)
@@ -644,34 +733,24 @@ class Topology:
                     f"unit bandwidth must be positive for traffic link "
                     f"({fa}, {fb}), got {unit_bw}"
                 )
-            involved = self._tasks_with_traffic_on_link(fa, fb)
-            links.append((fa, fb, unit_bw, involved))
-            for task in involved:
-                task.apply_link_bandwidth_share(fa, fb, unit_bw)
+            links.append((fa, fb, unit_bw, skip_by_physical.get((fa, fb), {})))
 
         pending = list(links)
         while pending:
             self.link_bandwidth_allocations.clear()
-            for fa, fb, unit_bw, involved in pending:
+            for fa, fb, unit_bw, skip_by_unit in pending:
                 if not self._frame_pair_connectable(fa, fb):
                     continue
-                reserved = len(involved)
-                if reserved < BANDWIDTH_UNIT:
-                    bw_snapshot = self._snapshot_task_bandwidths()
-                    try:
-                        link_allocation = self.allocate_link_bandwidth(
-                            fa, fb, unit_bw, reserved_units=reserved
-                        )
-                    finally:
-                        self._restore_task_bandwidths(bw_snapshot)
-                else:
-                    link_allocation = LinkBandwidthAllocation(
-                        frame_id_a=fa,
-                        frame_id_b=fb,
-                        unit_bandwidth=unit_bw,
-                        assignments=(),
-                        total_marginal_benefit=0.0,
+                bw_snapshot = self._snapshot_task_bandwidths()
+                try:
+                    link_allocation = self.allocate_link_bandwidth(
+                        fa,
+                        fb,
+                        unit_bw,
+                        skip_directions_by_unit=skip_by_unit or None,
                     )
+                finally:
+                    self._restore_task_bandwidths(bw_snapshot)
                 self.link_bandwidth_allocations.push(link_allocation)
 
             if len(self.link_bandwidth_allocations) == 0:
@@ -695,6 +774,81 @@ class Topology:
                 for item in pending
                 if _normalize_frame_pair(item[0], item[1]) != connected
             ]
+
+    def _assign_bandwidth_unit_index(
+        self,
+        frame_id_a: int,
+        frame_id_b: int,
+        unit_bandwidth: float,
+        unit_index: int,
+        time_kwargs: dict[str, object],
+        *,
+        apply: bool,
+        skip_directions: frozenset[tuple[int, int]] = frozenset(),
+    ) -> list[BandwidthUnitAssignment]:
+        """
+        单个 unit_index 上的有向带宽分配.
+
+        fa→fb 与 fb→fa 各贪心选一个 (实例, 通信阶段) 独占 unit_bandwidth;
+        skip_directions 标记该 unit 上已占用的有序框边.
+        """
+        directed_edges = (
+            (frame_id_a, frame_id_b),
+            (frame_id_b, frame_id_a),
+        )
+
+        def best_on_edge(
+            directed_from: int, directed_to: int
+        ) -> tuple[InferenceTask | None, tuple[str, str] | None, float]:
+            best_task: InferenceTask | None = None
+            best_pool_pair: tuple[str, str] | None = None
+            best_effect = float("-inf")
+            for infer_task in self.iter_tasks():
+                for pool_od in sorted(
+                    infer_task.pool_pairs_with_traffic_on_directed_edge(
+                        directed_from, directed_to
+                    )
+                ):
+                    effect = infer_task.get_conn_effect_for_directed_stage(
+                        directed_from,
+                        directed_to,
+                        pool_od,
+                        unit_bandwidth,
+                        **time_kwargs,
+                    )
+                    if effect > best_effect:
+                        best_effect = effect
+                        best_task = infer_task
+                        best_pool_pair = pool_od
+            return best_task, best_pool_pair, best_effect
+
+        assignments: list[BandwidthUnitAssignment] = []
+        for directed_from, directed_to in directed_edges:
+            if (directed_from, directed_to) in skip_directions:
+                continue
+            best_task, best_pool_pair, best_effect = best_on_edge(
+                directed_from, directed_to
+            )
+            if best_task is None or best_pool_pair is None:
+                continue
+            assignments.append(
+                BandwidthUnitAssignment(
+                    unit_index=unit_index,
+                    task_name=best_task.name,
+                    pool_pair=best_pool_pair,
+                    directed_from=directed_from,
+                    directed_to=directed_to,
+                    marginal_effect=best_effect,
+                )
+            )
+            if apply:
+                best_task.apply_directed_stage_bandwidth(
+                    directed_from,
+                    directed_to,
+                    best_pool_pair,
+                    unit_bandwidth,
+                )
+        return assignments
 
     @classmethod
     def from_mapping(
@@ -743,69 +897,49 @@ class Topology:
         frame_id_b: int,
         unit_bandwidth: float,
         *,
-        reserved_units: int = 0,
+        skip_directions_by_unit: Mapping[int, frozenset[tuple[int, int]]] | None = None,
     ) -> LinkBandwidthAllocation:
         """
         估算链路上带宽单元的贪心分配与总边际效益.
 
-        ``reserved_units`` 表示本调用前该链路上已占用的单元数(默认 0,即满
-        ``BANDWIDTH_UNIT`` 单元);仅预处理在首条逻辑链上显式传入非 0 值.
+        每个 unit_index 在 fa→fb 与 fb→fa 上各贪心选一个 (实例, 通信阶段)
+        独占 ``unit_bandwidth``;``skip_directions_by_unit`` 标记各 unit 上
+        调用前已占用的有序框边(预处理基准分配后传入).
 
-        总边际效益 = (分配后理论有效 TPS - 分配前理论有效 TPS) / 总分配带宽;
-        理论有效 TPS = sum(全部 task 的 Nr) / max(全部 task 的 t);
-        t 的模式由 Topology.instance_time_mode 控制.
+        总边际效益 = (分配后理论有效 TPS - 分配前理论有效 TPS) / 链路带宽;
+        链路带宽 = BANDWIDTH_UNIT × unit_bandwidth(交换机单端口总带宽).
         """
         if unit_bandwidth <= 0.0:
             return LinkBandwidthAllocation(
                 frame_id_a, frame_id_b, unit_bandwidth, (), 0.0
             )
 
-        if reserved_units < 0 or reserved_units > BANDWIDTH_UNIT:
-            raise ValueError(
-                f"reserved_units must be in [0, {BANDWIDTH_UNIT}], got {reserved_units}"
-            )
-
+        skip_by_unit = skip_directions_by_unit or {}
         assignments: list[BandwidthUnitAssignment] = []
         time_kwargs = self._marginal_benefit_time_kwargs()
         before_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
 
-        for unit_index in range(reserved_units, BANDWIDTH_UNIT):
-            best_task: InferenceTask | None = None
-            unit_marginal_benefit = float("-inf")
-
-            for infer_task in self.iter_tasks():
-                a2b = infer_task.check_conn_effect(frame_id_a, frame_id_b)
-                b2a = infer_task.check_conn_effect(frame_id_b, frame_id_a)
-                if not (a2b.applies or b2a.applies):
-                    continue
-                effect = infer_task.get_conn_effect(
-                    frame_id_a,
-                    frame_id_b,
-                    unit_bandwidth,
-                    **time_kwargs,
-                )
-                if effect > unit_marginal_benefit:
-                    unit_marginal_benefit = effect
-                    best_task = infer_task
-
-            if best_task is None:
-                break
-
-            assignments.append(
-                BandwidthUnitAssignment(
-                    unit_index=unit_index,
-                    task_name=best_task.name,
-                    marginal_effect=unit_marginal_benefit,
-                    frame_id_a=frame_id_a,
-                    frame_id_b=frame_id_b,
-                )
+        for unit_index in range(BANDWIDTH_UNIT):
+            skip_directions = skip_by_unit.get(unit_index, frozenset())
+            unit_assignments = self._assign_bandwidth_unit_index(
+                frame_id_a,
+                frame_id_b,
+                unit_bandwidth,
+                unit_index,
+                time_kwargs,
+                apply=True,
+                skip_directions=skip_directions,
             )
-            best_task.apply_link_bandwidth_share(frame_id_a, frame_id_b, unit_bandwidth)
+            if not unit_assignments:
+                if skip_directions:
+                    continue
+                break
+            assignments.extend(unit_assignments)
 
         after_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
-        total_allocated_bandwidth = len(assignments) * unit_bandwidth
-        if total_allocated_bandwidth > 0.0:
-            total_marginal_benefit = (after_tps - before_tps) / total_allocated_bandwidth
+        link_bandwidth = BANDWIDTH_UNIT * unit_bandwidth
+        if link_bandwidth > 0.0:
+            total_marginal_benefit = (after_tps - before_tps) / link_bandwidth
         else:
             total_marginal_benefit = 0.0
 
@@ -853,9 +987,10 @@ class Topology:
                 raise ValueError(
                     f"unknown task {assignment.task_name!r} in link allocation"
                 )
-            task.apply_link_bandwidth_share(
-                assignment.frame_id_a,
-                assignment.frame_id_b,
+            task.apply_directed_stage_bandwidth(
+                assignment.directed_from,
+                assignment.directed_to,
+                assignment.pool_pair,
                 allocation.unit_bandwidth,
             )
 

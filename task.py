@@ -576,6 +576,90 @@ class InferenceTask:
         marginal_gain = updated_marginal_benefit - current_marginal_benefit
         return marginal_gain / bandwidth
 
+    def pool_pairs_with_traffic_on_directed_edge(
+        self, directed_from: int, directed_to: int
+    ) -> frozenset[tuple[str, str]]:
+        """有序框边 directed_from→directed_to 上存在正流量的通信阶段(有序池对)."""
+        matched: set[tuple[str, str]] = set()
+        for pool_od, inner in self.data_volume_by_ordered_pool_pair.items():
+            if float(inner.get((directed_from, directed_to), 0.0)) > 0.0:
+                matched.add(pool_od)
+        return frozenset(matched)
+
+    def _bandwidth_after_directed_stage_share(
+        self,
+        directed_from: int,
+        directed_to: int,
+        pool_od: tuple[str, str],
+        delta: float,
+    ) -> dict[tuple[str, str], dict[tuple[int, int], float]]:
+        """预览:delta 独占分配给 pool_od 在 directed_from→directed_to 上."""
+        bw = {
+            pod: dict(inner)
+            for pod, inner in self.bandwidth_by_ordered_pool_pair.items()
+        }
+        if delta == 0.0:
+            return bw
+        shares = {pool_od: delta}
+        return self._accumulate_directed_link_bandwidth_share(
+            directed_from, directed_to, shares, base=bw
+        )
+
+    def get_conn_effect_for_directed_stage(
+        self,
+        directed_from: int,
+        directed_to: int,
+        pool_od: tuple[str, str],
+        bandwidth: float | int,
+        *,
+        instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
+        fixed_instance_time_s: float | None = None,
+    ) -> float:
+        """单有序框边、单通信阶段独占带宽增量下的边际收益."""
+        assert bandwidth > 0.0
+        if pool_od not in self.pool_pairs_with_traffic_on_directed_edge(
+            directed_from, directed_to
+        ):
+            return float("-inf")
+        updated_bandwidth = self._bandwidth_after_directed_stage_share(
+            directed_from, directed_to, pool_od, float(bandwidth)
+        )
+        time_kwargs = {
+            "instance_time_mode": instance_time_mode,
+            "fixed_instance_time_s": fixed_instance_time_s,
+        }
+        current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
+            self.bandwidth_by_ordered_pool_pair,
+            **time_kwargs,
+        )
+        updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
+            updated_bandwidth,
+            **time_kwargs,
+        )
+        current_marginal_benefit = current_nr / current_t
+        updated_marginal_benefit = updated_nr / updated_t
+        marginal_gain = updated_marginal_benefit - current_marginal_benefit
+        return marginal_gain / float(bandwidth)
+
+    def apply_directed_stage_bandwidth(
+        self,
+        directed_from: int,
+        directed_to: int,
+        pool_od: tuple[str, str],
+        delta: float,
+    ) -> None:
+        """delta 独占分配给 pool_od 在 directed_from→directed_to 上."""
+        if directed_from == directed_to:
+            raise ValueError("directed_from and directed_to must differ")
+        if delta == 0.0:
+            return
+        self._apply_directed_link_bandwidth_share(
+            directed_from,
+            directed_to,
+            delta,
+            shares={pool_od: delta},
+        )
+
     def apply_link_bandwidth_share(
         self,
         frame_id_a: int,
