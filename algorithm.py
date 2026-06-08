@@ -469,6 +469,7 @@ class Topology:
     tasks: dict[str, InferenceTask] = field(default_factory=dict)
     link_allocation_top_k: int = 10
     instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
+    task_instance_time_s: dict[str, float] = field(default_factory=dict)
     run_output: AlgorithmRunOutput | None = field(default=None, repr=False, compare=False)
     link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(init=False)
 
@@ -545,7 +546,16 @@ class Topology:
                 "instance_time_mode": InstanceTimeMode.LIMIT,
                 "fixed_instance_time_s": self._fixed_limit_instance_time_s(),
             }
-        return {"instance_time_mode": InstanceTimeMode.ACTUAL}
+        task_instance_time_s = dict(self.task_instance_time_s)
+        for task in self.iter_tasks():
+            if task.name in task_instance_time_s:
+                continue
+            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+            task_instance_time_s[task.name] = task.instance_time_s(ttft, tbt)
+        return {
+            "instance_time_mode": InstanceTimeMode.ACTUAL,
+            "task_instance_time_s": task_instance_time_s,
+        }
 
     def _snapshot_task_bandwidths(
         self,
@@ -691,7 +701,8 @@ class Topology:
         拓扑内全部任务的理论有效 TPS(用于单链路分配前后对比).
 
         sum(各 task 的 Nr) / max(各 task 的 t);无任务或 max(t)<=0 时返回 0.
-        t 由 instance_time_mode 决定: ACTUAL 取实时延迟,LIMIT 取全实例门限时间最大值.
+        t 由 instance_time_mode 决定: ACTUAL 取各用例 max(t)(本用例实时 ttft/tbt,
+        其余用例取 Topology.task_instance_time_s);LIMIT 取全实例门限时间最大值.
         frame_id_a/b 保留供调用方标识链路上下文,不参与聚合范围.
         """
         time_kwargs = self._marginal_benefit_time_kwargs()
@@ -1004,14 +1015,19 @@ class Topology:
             return None
         oxc, top_allocation = picked
         self._commit_link_allocation(oxc, top_allocation)
+        task_instance_time_s: dict[str, float] = {}
         for task in self.iter_tasks():
-            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+            ttft, tbt = task.refresh_current_ttft_tbt()
+            instance_time_s = task.instance_time_s(ttft, tbt)
+            task_instance_time_s[task.name] = instance_time_s
             self._write_run_output(
                 f"task = {task.name} oxc = {oxc.oxc_id} "
                 f"frame_a = {top_allocation.frame_id_a} "
                 f"frame_b = {top_allocation.frame_id_b} "
-                f"ttft = {ttft.total_s()} tbt = {tbt.total_s()}"
+                f"ttft = {ttft.total_s()} tbt = {tbt.total_s()} "
+                f"instance_time = {instance_time_s}"
             )
+        self.task_instance_time_s = task_instance_time_s
         return top_allocation
 
     def oxc(self) -> None:

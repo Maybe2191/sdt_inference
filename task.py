@@ -482,6 +482,36 @@ class InferenceTask:
             bandwidth_by_ordered_pool_pair,
         )
 
+    def refresh_current_ttft_tbt(
+        self,
+        bandwidth_by_ordered_pool_pair: Mapping[
+            tuple[str, str], Mapping[tuple[int, int], float]
+        ]
+        | None = None,
+    ) -> tuple[TTFTComponents, TBTComponents]:
+        """计算 TTFT/TBT 并写入 current_ttft、current_tbt."""
+        bw = (
+            self.bandwidth_by_ordered_pool_pair
+            if bandwidth_by_ordered_pool_pair is None
+            else bandwidth_by_ordered_pool_pair
+        )
+        ttft, tbt = self.compute_ttft_tbt(bw)
+        self.current_ttft = ttft
+        self.current_tbt = tbt
+        return ttft, tbt
+
+    def instance_time_s(
+        self,
+        ttft: TTFTComponents | None = None,
+        tbt: TBTComponents | None = None,
+    ) -> float:
+        """单实例时间: tbt × (output_tokens - 1) + ttft(秒)."""
+        if self.output_tokens is None:
+            raise ValueError("output_tokens must be set")
+        ttft_c = self.current_ttft if ttft is None else ttft
+        tbt_c = self.current_tbt if tbt is None else tbt
+        return tbt_c.total_s() * (self.output_tokens - 1) + ttft_c.total_s()
+
     def compute_bandwidth_growth_marginal_benefit(
         self,
         bandwidth_by_ordered_pool_pair: Mapping[
@@ -490,13 +520,15 @@ class InferenceTask:
         *,
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
+        task_instance_time_s: Mapping[str, float] | None = None,
     ) -> tuple[float, float]:
         """
         带宽增长边际效益的分子与分母.
 
         返回 (Nr, t):
         - Nr = output_tokens * batch_size * sigmoid_ttft * sigmoid_tbt
-        - t: ACTUAL 模式下为 ttft + (output_tokens - 1) * tbt(秒);
+        - t: ACTUAL 模式下为全部用例实例时间的最大值,
+          本用例取给定带宽表算出的 ttft/tbt,其余用例取 task_instance_time_s;
           LIMIT 模式下为 fixed_instance_time_s(全实例门限时间的最大值).
         原边际效益为 Nr / t.
         """
@@ -523,8 +555,24 @@ class InferenceTask:
                 )
             t = fixed_instance_time_s
         else:
-            t = tbt_s * (self.output_tokens - 1) + ttft_s
+            t = self._max_instance_time_s_for_marginal_benefit(
+                next_ttft, next_tbt, task_instance_time_s or {}
+            )
         return nr, t
+
+    def _max_instance_time_s_for_marginal_benefit(
+        self,
+        ttft: TTFTComponents,
+        tbt: TBTComponents,
+        task_instance_time_s: Mapping[str, float],
+    ) -> float:
+        """本用例用给定 ttft/tbt,其余用例用 task_instance_time_s,取 max(t)."""
+        max_t = self.instance_time_s(ttft, tbt)
+        for name, peer_t in task_instance_time_s.items():
+            if name == self.name:
+                continue
+            max_t = max(max_t, peer_t)
+        return max_t
 
     def check_conn_effect(self, frame_id_a: int, frame_id_b: int) -> ConnEffectCheck:
         """
@@ -553,6 +601,7 @@ class InferenceTask:
         *,
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
+        task_instance_time_s: Mapping[str, float] | None = None,
     ) -> float:
         """两框间给定带宽增量下的边际收益."""
         assert bandwidth > 0.0
@@ -562,6 +611,7 @@ class InferenceTask:
         time_kwargs = {
             "instance_time_mode": instance_time_mode,
             "fixed_instance_time_s": fixed_instance_time_s,
+            "task_instance_time_s": task_instance_time_s,
         }
         current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
             self.bandwidth_by_ordered_pool_pair,
@@ -614,6 +664,7 @@ class InferenceTask:
         *,
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
+        task_instance_time_s: Mapping[str, float] | None = None,
     ) -> float:
         """单有序框边、单通信阶段独占带宽增量下的边际收益."""
         assert bandwidth > 0.0
@@ -627,6 +678,7 @@ class InferenceTask:
         time_kwargs = {
             "instance_time_mode": instance_time_mode,
             "fixed_instance_time_s": fixed_instance_time_s,
+            "task_instance_time_s": task_instance_time_s,
         }
         current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
             self.bandwidth_by_ordered_pool_pair,
