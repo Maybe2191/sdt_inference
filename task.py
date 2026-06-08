@@ -59,7 +59,13 @@ TTFT_STAGE_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
 TBT_STAGE_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
     (PoolKind.K, PoolKind.A): 0.06,
     (PoolKind.A, PoolKind.F): 0.0,
+    (PoolKind.F, PoolKind.A): 1.0,
 }
+
+# TBT 阶段中基准数据量来自 EP 集合通信(非 tbt_data_volume)
+TBT_EP_STAGE_POOL_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {(PoolKind.F, PoolKind.A)}
+)
 
 ORDERED_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
     **TTFT_STAGE_DATA_VOLUME_RATIOS,
@@ -83,10 +89,13 @@ def _stage_data_volume_for_pool_pair(
     *,
     ttft_data_volume: float,
     tbt_data_volume: float,
+    ep_data_volume: float = 0.0,
 ) -> float:
     """按阶段取基准数据量 × 该有序池对的比例."""
     if pool_od in TTFT_STAGE_DATA_VOLUME_RATIOS:
         return ttft_data_volume * TTFT_STAGE_DATA_VOLUME_RATIOS[pool_od]
+    if pool_od in TBT_EP_STAGE_POOL_PAIRS:
+        return ep_data_volume * TBT_STAGE_DATA_VOLUME_RATIOS[pool_od]
     if pool_od in TBT_STAGE_DATA_VOLUME_RATIOS:
         return tbt_data_volume * TBT_STAGE_DATA_VOLUME_RATIOS[pool_od]
     raise KeyError(f"unknown ordered pool pair {pool_od!r}")
@@ -208,14 +217,17 @@ class TTFTComponents:
 
 @dataclass
 class TBTComponents:
-    """当前 TBT 分解(秒):有序池对 KA、AF 各自耗时."""
+    """当前 TBT 分解(秒):有序池对 KA、AF、FA 各自耗时."""
 
     ka_s: float = 0.0
     af_s: float = 0.0
+    fa_s: float = 0.0
 
-    def total_s(self) -> float:
-        """TBT = ka_s + af_s(秒);含 +inf 时总时为 +inf."""
-        return _latency_add_serial(self.ka_s, self.af_s)
+    def total_s(self, model_layers: int) -> float:
+        """TBT = ka_s + fa_s × model_layers(秒);不含 af_s."""
+        if model_layers <= 0:
+            raise ValueError(f"model_layers must be positive, got {model_layers}")
+        return _latency_add_serial(self.ka_s, self.fa_s * model_layers)
 
 
 def _stage_latency_s(
@@ -255,9 +267,10 @@ def compute_ttft_tbt_from_bandwidth(
     """
     由流量表与带宽表计算 TTFT / TBT 分解(秒).
 
-    TTFT 含 K→P,P→K,P→A 三阶段;TBT 含 K→A、A→F 两阶段.各阶段为对应有序池对下
+    TTFT 含 K→P,P→K,P→A 三阶段;TBT 含 K→A、A→F、F→A 三阶段.各阶段为对应有序池对下
     所有框→框流的 max(data_volume / bandwidth).总 TTFT 见 TTFTComponents.total_s():
-    kp_s + max(pk_s, pa_s);总 TBT 见 TBTComponents.total_s(): ka_s + af_s.
+    kp_s + max(pk_s, pa_s);总 TBT 见 TBTComponents.total_s(model_layers):
+    ka_s + fa_s × model_layers(不含 af_s).
     """
     ttft_lat = {
         od: _stage_latency_s(
@@ -279,6 +292,7 @@ def compute_ttft_tbt_from_bandwidth(
         TBTComponents(
             ka_s=tbt_lat[(PoolKind.K, PoolKind.A)],
             af_s=tbt_lat[(PoolKind.A, PoolKind.F)],
+            fa_s=tbt_lat[(PoolKind.F, PoolKind.A)],
         ),
     )
 
@@ -294,9 +308,11 @@ class InferenceTask:
     input_tokens: int | None = None
     output_tokens: int | None = None
     batch_size: int | None = None
+    model_layers: int | None = None
 
     ttft_data_volume: float = 0.0
     tbt_data_volume: float = 0.0
+    ep_data_volume: float = 0.0
     current_ttft: TTFTComponents = field(default_factory=TTFTComponents)
     current_tbt: TBTComponents = field(default_factory=TBTComponents)
 
@@ -311,6 +327,12 @@ class InferenceTask:
     ] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.model_layers is None:
+            self.model_layers = 1
+        elif self.model_layers <= 0:
+            raise ValueError(
+                f"model_layers must be a positive integer, got {self.model_layers!r}"
+            )
         self._init_bandwidth_and_data_volume()
 
     def _init_bandwidth_and_data_volume(self) -> None:
@@ -350,6 +372,7 @@ class InferenceTask:
                     pool_od,
                     ttft_data_volume=self.ttft_data_volume,
                     tbt_data_volume=self.tbt_data_volume,
+                    ep_data_volume=self.ep_data_volume,
                 )
                 for fp, w in weights.items():
                     inner_d[fp] = alloc * (w / total_w)
@@ -510,7 +533,7 @@ class InferenceTask:
             raise ValueError("output_tokens must be set")
         ttft_c = self.current_ttft if ttft is None else ttft
         tbt_c = self.current_tbt if tbt is None else tbt
-        return tbt_c.total_s() * (self.output_tokens - 1) + ttft_c.total_s()
+        return tbt_c.total_s(self.model_layers) * (self.output_tokens - 1) + ttft_c.total_s()
 
     def compute_bandwidth_growth_marginal_benefit(
         self,
@@ -538,7 +561,7 @@ class InferenceTask:
             raise ValueError("output_tokens and batch_size must be set")
 
         next_ttft, next_tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
-        tbt_s = next_tbt.total_s()
+        tbt_s = next_tbt.total_s(self.model_layers)
         ttft_s = next_ttft.total_s()
         next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
         next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
@@ -751,8 +774,10 @@ class InferenceTask:
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         batch_size: int | None = None,
+        model_layers: int | None = None,
         ttft_data_volume: float = 0.0,
         tbt_data_volume: float = 0.0,
+        ep_data_volume: float = 0.0,
         current_ttft: TTFTComponents | None = None,
         current_tbt: TBTComponents | None = None,
     ) -> InferenceTask:
@@ -768,8 +793,10 @@ class InferenceTask:
             input_tokens,
             output_tokens,
             batch_size,
+            model_layers,
             ttft_data_volume,
             tbt_data_volume,
+            ep_data_volume,
             current_ttft if current_ttft is not None else TTFTComponents(),
             current_tbt if current_tbt is not None else TBTComponents(),
         )

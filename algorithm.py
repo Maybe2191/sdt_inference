@@ -117,6 +117,34 @@ def compute_stage_data_volumes_from_model(
     return ttft_data_volume, tbt_data_volume
 
 
+def compute_ep_data_volume_gb(
+    *,
+    H: int,
+    topK: int,
+    batch_size: int,
+    a_pool_card_count: int,
+) -> float:
+    """
+    F→A EP 集合通信数据量(Gb).
+
+    字节量 = batch_size × H × topK × 2 × A 池卡数;再按 10^9 bit/Gb 换算.
+    配置无 H/topK 或 A 池卡数为 0 时由调用方传入 0 结果.
+    """
+    if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
+        return 0.0
+    _BITS_PER_GB = 10**9
+    total_bytes = batch_size * H * topK * 2 * a_pool_card_count
+    return total_bytes * 8 / _BITS_PER_GB
+
+
+def _a_pool_card_count(pool_to_nodes: Mapping[str, Sequence[int]]) -> int:
+    """A 池节点总数(卡数)."""
+    nodes = pool_to_nodes.get(PoolKind.A)
+    if not nodes:
+        return 0
+    return len(nodes)
+
+
 def resolve_task_dir(task_name: str) -> Path:
     """解析用例目录: {cwd}/{task_name}."""
     if not task_name or task_name.strip() != task_name:
@@ -209,17 +237,34 @@ def build_task_from_entry(task_cfg: Mapping[str, object]) -> InferenceTask:
         output_tokens=output_tokens,
         batch_size=batch_size,
     )
+    pool_to_nodes = _parse_pool_placements(task_cfg)
+    # model_layers 用于 TBT 时延(fa_s × model_layers).
+    model_layers: int | None = (
+        int(task_cfg["model_layers"])  # type: ignore[arg-type]
+        if "model_layers" in task_cfg
+        else None
+    )
+    ep_data_volume = 0.0
+    if "H" in task_cfg and "topK" in task_cfg:
+        ep_data_volume = compute_ep_data_volume_gb(
+            H=int(task_cfg["H"]),  # type: ignore[arg-type]
+            topK=int(task_cfg["topK"]),  # type: ignore[arg-type]
+            batch_size=batch_size,
+            a_pool_card_count=_a_pool_card_count(pool_to_nodes),
+        )
 
     return InferenceTask.from_mapping(
         str(task_cfg["name"]),
-        _parse_pool_placements(task_cfg),
+        pool_to_nodes,
         ttft_limit_s=float(task_cfg["ttft_limit_s"]),  # type: ignore[arg-type]
         tbt_limit_s=float(task_cfg["tbt_limit_s"]),  # type: ignore[arg-type]
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         batch_size=batch_size,
+        model_layers=model_layers,
         ttft_data_volume=ttft_data_volume,
         tbt_data_volume=tbt_data_volume,
+        ep_data_volume=ep_data_volume,
     )
 
 
@@ -1024,7 +1069,7 @@ class Topology:
                 f"task = {task.name} oxc = {oxc.oxc_id} "
                 f"frame_a = {top_allocation.frame_id_a} "
                 f"frame_b = {top_allocation.frame_id_b} "
-                f"ttft = {ttft.total_s()} tbt = {tbt.total_s()} "
+                f"ttft = {ttft.total_s()} tbt = {tbt.total_s(task.model_layers)} "
                 f"instance_time = {instance_time_s}"
             )
         self.task_instance_time_s = task_instance_time_s
@@ -1194,7 +1239,7 @@ class Topology:
 
             ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
             ttft_s = ttft.total_s()
-            tbt_s = tbt.total_s()
+            tbt_s = tbt.total_s(task.model_layers)
             decode_steps = max(0, task.output_tokens - 1)
             instance_time_s = ttft_s + decode_steps * tbt_s
 
@@ -1438,12 +1483,14 @@ def print_inference_task_summary(
     print(f"  kv_cache: {kv_bytes} B/token, {kv_gb:.6g} Gb/token")
     print(
         f"  stage data volume: ttft={task.ttft_data_volume:.6g} Gb, "
-        f"tbt={task.tbt_data_volume:.6g} Gb"
+        f"tbt={task.tbt_data_volume:.6g} Gb, ep={task.ep_data_volume:.6g} Gb"
     )
     print(f"  placements: {task.placement_map()}")
     print(
         f"  initial latency (zero link bw): "
-        f"ttft={ttft.total_s():.6g}s {ttft}, tbt={tbt.total_s():.6g}s {tbt}"
+        f"ttft={ttft.total_s():.6g}s {ttft}, "
+        f"tbt={tbt.total_s(task.model_layers):.6g}s {tbt} "
+        f"(model_layers={task.model_layers})"
     )
     print("  data_volume_by_ordered_pool_pair:")
     for pool_od in sorted(task.data_volume_by_ordered_pool_pair):
