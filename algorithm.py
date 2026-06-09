@@ -476,6 +476,14 @@ class LinkBandwidthAllocationQueue:
 
 
 @dataclass(frozen=True)
+class TaskStateSnapshot:
+    """各任务 bandwidth 与 Topology.task_instance_time_s 的快照(估算回滚用)."""
+
+    bandwidths: dict[str, dict[tuple[str, str], dict[tuple[int, int], float]]]
+    instance_times: dict[str, float]
+
+
+@dataclass(frozen=True)
 class TaskTpsDetail:
     """单任务有效 TPS 计算明细."""
 
@@ -516,7 +524,10 @@ class Topology:
     instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
     task_instance_time_s: dict[str, float] = field(default_factory=dict)
     run_output: AlgorithmRunOutput | None = field(default=None, repr=False, compare=False)
-    link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(init=False)
+    link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(
+        default_factory=lambda: LinkBandwidthAllocationQueue(10),
+        repr=False,
+    )
 
     def __post_init__(self) -> None:
         for fid, fr in self.frames.items():
@@ -585,6 +596,38 @@ class Topology:
         """LIMIT 模式:全部实例 ttft_limit + tbt_limit*(output_tokens-1) 的最大值."""
         return max_limit_instance_time_s(self.iter_tasks())
 
+    def _update_task_instance_time(self, task_name: str) -> float:
+        """按 task 当前 bandwidth 重算 t 并写入 task_instance_time_s."""
+        task = self.task_at(task_name)
+        if task is None:
+            raise ValueError(f"unknown task {task_name!r}")
+        ttft, tbt = task.refresh_current_ttft_tbt()
+        instance_time_s = task.instance_time_s(ttft, tbt)
+        self.task_instance_time_s[task_name] = instance_time_s
+        return instance_time_s
+
+    def _refresh_all_task_instance_times(self) -> None:
+        """全量刷新各 task 的 task_instance_time_s."""
+        for task in self.iter_tasks():
+            self._update_task_instance_time(task.name)
+
+    def _apply_directed_stage_bandwidth(
+        self,
+        task: InferenceTask,
+        directed_from: int,
+        directed_to: int,
+        pool_od: tuple[str, str],
+        delta: float,
+        *,
+        sync_time: bool = True,
+    ) -> None:
+        """写 task 带宽;sync_time 为 True 时同步更新 Topology.task_instance_time_s."""
+        task.apply_directed_stage_bandwidth(
+            directed_from, directed_to, pool_od, delta
+        )
+        if sync_time:
+            self._update_task_instance_time(task.name)
+
     def _marginal_benefit_time_kwargs(self) -> dict[str, object]:
         if self.instance_time_mode is InstanceTimeMode.LIMIT:
             return {
@@ -602,29 +645,28 @@ class Topology:
             "task_instance_time_s": task_instance_time_s,
         }
 
-    def _snapshot_task_bandwidths(
-        self,
-    ) -> dict[str, dict[tuple[str, str], dict[tuple[int, int], float]]]:
-        """深拷贝各任务 bandwidth_by_ordered_pool_pair,用于估算后恢复."""
-        return {
-            name: {
-                pool_od: dict(inner)
-                for pool_od, inner in task.bandwidth_by_ordered_pool_pair.items()
-            }
-            for name, task in self.tasks.items()
-        }
+    def _snapshot_task_state(self) -> TaskStateSnapshot:
+        """深拷贝各任务 bandwidth 与 task_instance_time_s,用于估算后恢复."""
+        return TaskStateSnapshot(
+            bandwidths={
+                name: {
+                    pool_od: dict(inner)
+                    for pool_od, inner in task.bandwidth_by_ordered_pool_pair.items()
+                }
+                for name, task in self.tasks.items()
+            },
+            instance_times=dict(self.task_instance_time_s),
+        )
 
-    def _restore_task_bandwidths(
-        self,
-        snapshot: Mapping[str, Mapping[tuple[str, str], Mapping[tuple[int, int], float]]],
-    ) -> None:
-        for name, bw in snapshot.items():
+    def _restore_task_state(self, snapshot: TaskStateSnapshot) -> None:
+        for name, bw in snapshot.bandwidths.items():
             task = self.tasks.get(name)
             if task is None:
                 continue
             task.bandwidth_by_ordered_pool_pair = {
                 pool_od: dict(inner) for pool_od, inner in bw.items()
             }
+        self.task_instance_time_s = dict(snapshot.instance_times)
 
     def _unit_bandwidth_for_frame(self, frame_id: int) -> float:
         return self.frames[frame_id].switches[0].bandwidth / BANDWIDTH_UNIT
@@ -723,14 +765,20 @@ class Topology:
                             f"{BANDWIDTH_UNIT} directional slots on this edge"
                         )
 
-                    task.apply_directed_stage_bandwidth(
-                        directed_from, directed_to, pool_od, unit_bw
+                    self._apply_directed_stage_bandwidth(
+                        task,
+                        directed_from,
+                        directed_to,
+                        pool_od,
+                        unit_bw,
+                        sync_time=False,
                     )
                     skip_sets.setdefault(unit_index, set()).add(
                         (directed_from, directed_to)
                     )
                     frozen_skips[unit_index] = frozenset(skip_sets[unit_index])
 
+        self._refresh_all_task_instance_times()
         return {
             physical: {
                 unit_index: frozenset(edges)
@@ -797,7 +845,7 @@ class Topology:
             for fa, fb, unit_bw, skip_by_unit in pending:
                 if not self._frame_pair_connectable(fa, fb):
                     continue
-                bw_snapshot = self._snapshot_task_bandwidths()
+                state_snapshot = self._snapshot_task_state()
                 try:
                     link_allocation = self.allocate_link_bandwidth(
                         fa,
@@ -806,7 +854,7 @@ class Topology:
                         skip_directions_by_unit=skip_by_unit or None,
                     )
                 finally:
-                    self._restore_task_bandwidths(bw_snapshot)
+                    self._restore_task_state(state_snapshot)
                 self.link_bandwidth_allocations.push(link_allocation)
 
             if len(self.link_bandwidth_allocations) == 0:
@@ -854,7 +902,9 @@ class Topology:
         )
 
         def best_on_edge(
-            directed_from: int, directed_to: int
+            directed_from: int,
+            directed_to: int,
+            edge_time_kwargs: dict[str, object],
         ) -> tuple[InferenceTask | None, tuple[str, str] | None, float]:
             best_task: InferenceTask | None = None
             best_pool_pair: tuple[str, str] | None = None
@@ -870,7 +920,7 @@ class Topology:
                         directed_to,
                         pool_od,
                         unit_bandwidth,
-                        **time_kwargs,
+                        **edge_time_kwargs,
                     )
                     if effect > best_effect:
                         best_effect = effect
@@ -882,8 +932,11 @@ class Topology:
         for directed_from, directed_to in directed_edges:
             if (directed_from, directed_to) in skip_directions:
                 continue
+            edge_time_kwargs = (
+                self._marginal_benefit_time_kwargs() if apply else time_kwargs
+            )
             best_task, best_pool_pair, best_effect = best_on_edge(
-                directed_from, directed_to
+                directed_from, directed_to, edge_time_kwargs
             )
             if best_task is None or best_pool_pair is None:
                 continue
@@ -898,11 +951,13 @@ class Topology:
                 )
             )
             if apply:
-                best_task.apply_directed_stage_bandwidth(
+                self._apply_directed_stage_bandwidth(
+                    best_task,
                     directed_from,
                     directed_to,
                     best_pool_pair,
                     unit_bandwidth,
+                    sync_time=True,
                 )
         return assignments
 
@@ -1008,8 +1063,8 @@ class Topology:
         )
 
     def _frame_pair_connectable(self, frame_id_a: int, frame_id_b: int) -> bool:
-        for oxc in self.iter_oxcs():
-            if oxc.check_link(frame_id_a, frame_id_b):
+        for cur_oxc in self.iter_oxcs():
+            if cur_oxc.check_link(frame_id_a, frame_id_b):
                 return True
         return False
 
@@ -1021,33 +1076,37 @@ class Topology:
             return None
         max_score = -1
         best_oxc: OXC | None = None
-        for oxc in self.iter_oxcs():
-            scores = oxc.score_link_bandwidth_allocations(self.link_bandwidth_allocations)
+        for cur_oxc in self.iter_oxcs():
+            scores = cur_oxc.score_link_bandwidth_allocations(
+                self.link_bandwidth_allocations
+            )
             if scores == -1:
                 continue
             if scores > max_score:
                 max_score = scores
-                best_oxc = oxc
+                best_oxc = cur_oxc
         if best_oxc is None:
             return None
         top_allocation = next(self.link_bandwidth_allocations.iter_by_benefit_desc())
         return best_oxc, top_allocation
 
     def _commit_link_allocation(
-        self, oxc: OXC, allocation: LinkBandwidthAllocation
+        self, target_oxc: OXC, allocation: LinkBandwidthAllocation
     ) -> None:
-        oxc.add_link(allocation.frame_id_a, allocation.frame_id_b)
+        target_oxc.add_link(allocation.frame_id_a, allocation.frame_id_b)
         for assignment in allocation.assignments:
             task = self.task_at(assignment.task_name)
             if task is None:
                 raise ValueError(
                     f"unknown task {assignment.task_name!r} in link allocation"
                 )
-            task.apply_directed_stage_bandwidth(
+            self._apply_directed_stage_bandwidth(
+                task,
                 assignment.directed_from,
                 assignment.directed_to,
                 assignment.pool_pair,
                 allocation.unit_bandwidth,
+                sync_time=True,
             )
 
     def _establish_top_allocation_link(self) -> LinkBandwidthAllocation | None:
@@ -1058,21 +1117,20 @@ class Topology:
         picked = self._pick_best_oxc_and_top_allocation()
         if picked is None:
             return None
-        oxc, top_allocation = picked
-        self._commit_link_allocation(oxc, top_allocation)
-        task_instance_time_s: dict[str, float] = {}
+        selected_oxc, top_allocation = picked
+        self._commit_link_allocation(selected_oxc, top_allocation)
         for task in self.iter_tasks():
-            ttft, tbt = task.refresh_current_ttft_tbt()
-            instance_time_s = task.instance_time_s(ttft, tbt)
-            task_instance_time_s[task.name] = instance_time_s
+            instance_time_s = self.task_instance_time_s.get(task.name)
+            if instance_time_s is None:
+                instance_time_s = self._update_task_instance_time(task.name)
+            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
             self._write_run_output(
-                f"task = {task.name} oxc = {oxc.oxc_id} "
+                f"task = {task.name} oxc = {selected_oxc.oxc_id} "
                 f"frame_a = {top_allocation.frame_id_a} "
                 f"frame_b = {top_allocation.frame_id_b} "
                 f"ttft = {ttft.total_s()} tbt = {tbt.total_s(task.model_layers)} "
                 f"instance_time = {instance_time_s}"
             )
-        self.task_instance_time_s = task_instance_time_s
         return top_allocation
 
     def oxc(self) -> None:
@@ -1080,8 +1138,8 @@ class Topology:
         while True:
             # 获取所有可连框对
             connectable_frames: set[tuple[int, int]] = set()
-            for oxc in self.iter_oxcs():
-                connectable_frames.update(oxc.available_port_pairs())
+            for cur_oxc in self.iter_oxcs():
+                connectable_frames.update(cur_oxc.available_port_pairs())
             if not connectable_frames:
                 break
             # 遍历所有可连接的物理框对,计算连接收益,并记录前K条最高收益的连接
@@ -1096,11 +1154,11 @@ class Topology:
                         f"{self.frames[fa].switches[0].bandwidth}, "
                         f"BANDWIDTH_UNIT={BANDWIDTH_UNIT})"
                     )
-                bw_snapshot = self._snapshot_task_bandwidths()
+                state_snapshot = self._snapshot_task_state()
                 try:
                     link_allocation = self.allocate_link_bandwidth(fa, fb, unit_bw)
                 finally:
-                    self._restore_task_bandwidths(bw_snapshot)
+                    self._restore_task_state(state_snapshot)
                 if not link_allocation.assignments:
                     continue
                 self.link_bandwidth_allocations.push(link_allocation)
@@ -1197,11 +1255,11 @@ class Topology:
                         f"{self.frames[fa].switches[0].bandwidth}, "
                         f"BANDWIDTH_UNIT={BANDWIDTH_UNIT})"
                     )
-                bw_snapshot = self._snapshot_task_bandwidths()
+                state_snapshot = self._snapshot_task_state()
                 try:
                     link_allocation = self.allocate_link_bandwidth(fa, fb, unit_bw)
                 finally:
-                    self._restore_task_bandwidths(bw_snapshot)
+                    self._restore_task_state(state_snapshot)
                 if not link_allocation.assignments:
                     continue
                 self.link_bandwidth_allocations.push(link_allocation)

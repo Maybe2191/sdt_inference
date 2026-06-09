@@ -507,10 +507,9 @@ class InferenceTask:
 
     def refresh_current_ttft_tbt(
         self,
-        bandwidth_by_ordered_pool_pair: Mapping[
-            tuple[str, str], Mapping[tuple[int, int], float]
-        ]
-        | None = None,
+        bandwidth_by_ordered_pool_pair: (
+            Mapping[tuple[str, str], Mapping[tuple[int, int], float]] | None
+        ) = None,
     ) -> tuple[TTFTComponents, TBTComponents]:
         """计算 TTFT/TBT 并写入 current_ttft、current_tbt."""
         bw = (
@@ -533,7 +532,9 @@ class InferenceTask:
             raise ValueError("output_tokens must be set")
         ttft_c = self.current_ttft if ttft is None else ttft
         tbt_c = self.current_tbt if tbt is None else tbt
-        return tbt_c.total_s(self.model_layers) * (self.output_tokens - 1) + ttft_c.total_s()
+        return (
+            tbt_c.total_s(self.model_layers) * (self.output_tokens - 1) + ttft_c.total_s()
+        )
 
     def compute_bandwidth_growth_marginal_benefit(
         self,
@@ -597,6 +598,28 @@ class InferenceTask:
             max_t = max(max_t, peer_t)
         return max_t
 
+    def _time_kwargs_with_bandwidth_instance_time(
+        self,
+        bandwidth_by_ordered_pool_pair: Mapping[
+            tuple[str, str], Mapping[tuple[int, int], float]
+        ],
+        *,
+        instance_time_mode: InstanceTimeMode,
+        fixed_instance_time_s: float | None,
+        task_instance_time_s: Mapping[str, float] | None,
+    ) -> dict[str, object]:
+        """ACTUAL 模式下将本 task 在给定 bandwidth 下的 t 合并进 task_instance_time_s."""
+        kwargs: dict[str, object] = {
+            "instance_time_mode": instance_time_mode,
+            "fixed_instance_time_s": fixed_instance_time_s,
+        }
+        if instance_time_mode is InstanceTimeMode.ACTUAL:
+            times = dict(task_instance_time_s or {})
+            ttft, tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
+            times[self.name] = self.instance_time_s(ttft, tbt)
+            kwargs["task_instance_time_s"] = times
+        return kwargs
+
     def check_conn_effect(self, frame_id_a: int, frame_id_b: int) -> ConnEffectCheck:
         """
         判断有序框边 frame_id_a→frame_id_b 上是否存在流量.
@@ -640,9 +663,15 @@ class InferenceTask:
             self.bandwidth_by_ordered_pool_pair,
             **time_kwargs,
         )
+        updated_time_kwargs = self._time_kwargs_with_bandwidth_instance_time(
+            updated_bandwidth,
+            instance_time_mode=instance_time_mode,
+            fixed_instance_time_s=fixed_instance_time_s,
+            task_instance_time_s=task_instance_time_s,
+        )
         updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
             updated_bandwidth,
-            **time_kwargs,
+            **updated_time_kwargs,
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t
@@ -668,8 +697,7 @@ class InferenceTask:
     ) -> dict[tuple[str, str], dict[tuple[int, int], float]]:
         """预览:delta 独占分配给 pool_od 在 directed_from→directed_to 上."""
         bw = {
-            pod: dict(inner)
-            for pod, inner in self.bandwidth_by_ordered_pool_pair.items()
+            pod: dict(inner) for pod, inner in self.bandwidth_by_ordered_pool_pair.items()
         }
         if delta == 0.0:
             return bw
@@ -707,9 +735,15 @@ class InferenceTask:
             self.bandwidth_by_ordered_pool_pair,
             **time_kwargs,
         )
+        updated_time_kwargs = self._time_kwargs_with_bandwidth_instance_time(
+            updated_bandwidth,
+            instance_time_mode=instance_time_mode,
+            fixed_instance_time_s=fixed_instance_time_s,
+            task_instance_time_s=task_instance_time_s,
+        )
         updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
             updated_bandwidth,
-            **time_kwargs,
+            **updated_time_kwargs,
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t
