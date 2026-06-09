@@ -21,6 +21,8 @@ from task import (
     InferenceTask,
     InstanceTimeMode,
     PoolKind,
+    TBT_STAGE_POOL_PAIRS,
+    TTFT_STAGE_POOL_PAIRS,
     max_limit_instance_time_s,
 )
 
@@ -133,7 +135,7 @@ def compute_ep_data_volume_gb(
     if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
         return 0.0
     _BITS_PER_GB = 10**9
-    total_bytes = batch_size * H * topK * 2 * a_pool_card_count
+    total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 0.2
     return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -1508,6 +1510,29 @@ def print_topology_connections(topo: Topology, *, file: object | None = None) ->
             )
         writeln()
 
+def format_task_bandwidth_allocation_lines(task: InferenceTask) -> list[str]:
+    """单任务最终带宽:按 TTFT/TBT 阶段、有序池对、框→框边输出."""
+    lines: list[str] = [f"  task {task.name!r}:"]
+    for phase_name, pool_pairs in (
+        ("TTFT", TTFT_STAGE_POOL_PAIRS),
+        ("TBT", TBT_STAGE_POOL_PAIRS),
+    ):
+        phase_lines: list[str] = []
+        for pool_od in pool_pairs:
+            inner = task.bandwidth_by_ordered_pool_pair.get(pool_od, {})
+            positive = sorted(
+                ((fa, fb), bw) for (fa, fb), bw in inner.items() if float(bw) > 0.0
+            )
+            if not positive:
+                continue
+            stage_total = sum(bw for _, bw in positive)
+            phase_lines.append(f"    stage {pool_od}: total={stage_total:.6g}")
+            for (fa, fb), bw in positive:
+                phase_lines.append(f"      frame {fa} -> {fb}: {bw:.6g}")
+        if phase_lines:
+            lines.append(f"    {phase_name}:")
+            lines.extend(phase_lines)
+    return lines
 
 def print_inference_task_summary(
     task: InferenceTask, task_cfg: Mapping[str, object]
@@ -1645,6 +1670,10 @@ def main() -> None:
                 f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
                 f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
             )
+        run_output.write_line("=== final bandwidth allocation by task / stage / pool pair ===")
+        for task in topo.iter_tasks():
+            for line in format_task_bandwidth_allocation_lines(task):
+                run_output.write_line(line)
         run_output.write_line(f"算法输出文件: {output_path.resolve()}")
 
 
