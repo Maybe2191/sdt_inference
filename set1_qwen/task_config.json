@@ -1,0 +1,30 @@
+{
+  "topology": {
+    "num_frames": 4,
+    "cards_per_frame": 64
+  },
+  "tasks": [
+    {
+      "name": "qwen3_235B_A22B",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.1,
+      "input_tokens": 32000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "0..63"},
+        {"pool": "A", "nodes": "64..127"},
+        {"pool": "F", "nodes": "128..191"},
+        {"pool": "K", "nodes": "192..255"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 94,
+          "num_kv_heads": 4,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    }
+  ]
+}
