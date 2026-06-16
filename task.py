@@ -15,6 +15,7 @@ from typing import Iterable, Mapping, Sequence
 DEFAULT_LOGIT_A: float = 0.1
 DEFAULT_LOGIT_DENOM_SCALE: float = 0.08
 DEFAULT_FRAME_NODE_MODULUS: int = 64
+DEFAULT_SLO_T_DEGRADATION_FACTOR: float = 5.0
 
 
 class InstanceTimeMode(Enum):
@@ -536,6 +537,19 @@ class InferenceTask:
             tbt_c.total_s(self.model_layers) * (self.output_tokens - 1) + ttft_c.total_s()
         )
 
+    def _satisfies_slo_limits(self, ttft: TTFTComponents, tbt: TBTComponents) -> bool:
+        """本用例 ttft/tbt 是否同时满足 TTFT/TBT 门限."""
+        if self.ttft_limit_s is None or self.tbt_limit_s is None:
+            raise ValueError("ttft_limit_s and tbt_limit_s must be set")
+        ttft_s = ttft.total_s()
+        tbt_s = tbt.total_s(self.model_layers)
+        return (
+            math.isfinite(ttft_s)
+            and math.isfinite(tbt_s)
+            and ttft_s <= self.ttft_limit_s
+            and tbt_s <= self.tbt_limit_s
+        )
+
     def compute_bandwidth_growth_marginal_benefit(
         self,
         bandwidth_by_ordered_pool_pair: Mapping[
@@ -545,6 +559,8 @@ class InferenceTask:
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
         task_instance_time_s: Mapping[str, float] | None = None,
+        apply_slo_t_degradation: bool = False,
+        slo_t_degradation_factor: float = DEFAULT_SLO_T_DEGRADATION_FACTOR,
     ) -> tuple[float, float]:
         """
         带宽增长边际效益的分子与分母.
@@ -554,6 +570,7 @@ class InferenceTask:
         - t: ACTUAL 模式下为全部用例实例时间的最大值,
           本用例取给定带宽表算出的 ttft/tbt,其余用例取 task_instance_time_s;
           LIMIT 模式下为 fixed_instance_time_s(全实例门限时间的最大值).
+          apply_slo_t_degradation 为真且本用例 SLO 未满足时,整段 t 乘以 slo_t_degradation_factor.
         原边际效益为 Nr / t.
         """
         if self.ttft_limit_s is None or self.tbt_limit_s is None:
@@ -582,6 +599,10 @@ class InferenceTask:
             t = self._max_instance_time_s_for_marginal_benefit(
                 next_ttft, next_tbt, task_instance_time_s or {}
             )
+            if apply_slo_t_degradation and not self._satisfies_slo_limits(
+                next_ttft, next_tbt
+            ):
+                t *= slo_t_degradation_factor
         return nr, t
 
     def _max_instance_time_s_for_marginal_benefit(
@@ -731,9 +752,13 @@ class InferenceTask:
             "fixed_instance_time_s": fixed_instance_time_s,
             "task_instance_time_s": task_instance_time_s,
         }
+        stage_time_kwargs: dict[str, object] = {
+            **time_kwargs,
+            "apply_slo_t_degradation": True,
+        }
         current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
             self.bandwidth_by_ordered_pool_pair,
-            **time_kwargs,
+            **stage_time_kwargs,
         )
         updated_time_kwargs = self._time_kwargs_with_bandwidth_instance_time(
             updated_bandwidth,
@@ -744,6 +769,7 @@ class InferenceTask:
         updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
             updated_bandwidth,
             **updated_time_kwargs,
+            apply_slo_t_degradation=True,
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t

@@ -797,10 +797,13 @@ class Topology:
 
         sum(各 task 的 Nr) / max(各 task 的 t);无任务或 max(t)<=0 时返回 0.
         t 由 instance_time_mode 决定: ACTUAL 取各用例 max(t)(本用例实时 ttft/tbt,
-        其余用例取 Topology.task_instance_time_s);LIMIT 取全实例门限时间最大值.
+        其余用例取 Topology.task_instance_time_s),本用例 SLO 未满足时整段 t 乘劣化系数;
+        LIMIT 取全实例门限时间最大值.
         frame_id_a/b 保留供调用方标识链路上下文,不参与聚合范围.
         """
         time_kwargs = self._marginal_benefit_time_kwargs()
+        if self.instance_time_mode is not InstanceTimeMode.LIMIT:
+            time_kwargs = {**time_kwargs, "apply_slo_t_degradation": True}
         sum_nr = 0.0
         if self.instance_time_mode is InstanceTimeMode.LIMIT:
             max_t = self._fixed_limit_instance_time_s()
@@ -1150,8 +1153,8 @@ class Topology:
             return None
         selected_oxc, top_allocation = picked
         self._commit_link_allocation(selected_oxc, top_allocation)
-        if selected_oxc.oxc_id == 345 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 1:
-            print('debug')
+        # if selected_oxc.oxc_id == 345 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 1:
+        #     print('debug')
         for task in self.iter_tasks():
             instance_time_s = self.task_instance_time_s.get(task.name)
             if instance_time_s is None:
