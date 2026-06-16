@@ -28,9 +28,9 @@
     },
     {
       "name": "qwen3_235B_A22B_2",
-      "ttft_limit_s": 6.0,
-      "tbt_limit_s": 0.1,
-      "input_tokens": 32000,
+      "ttft_limit_s": 1.0,
+      "tbt_limit_s": 0.05,
+      "input_tokens": 8000,
       "output_tokens": 1000,
       "batch_size": 32,
       "placements": [

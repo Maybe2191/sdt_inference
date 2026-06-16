@@ -148,7 +148,7 @@ def _merged_node_counts_by_pool_and_frame(
     for p in placements:
         per = out.setdefault(p.pool_id, {})
         for node in p.nodes:
-            fid = node // DEFAULT_FRAME_NODE_MODULUS
+            fid = node // 96
             per[fid] = per.get(fid, 0) + 1
     return out
 

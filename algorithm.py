@@ -27,7 +27,7 @@ from task import (
 )
 
 BANDWIDTH_UNIT = 10
-SWITCH_CARD_PORT_END = 512
+SWITCH_CARD_PORT_END = 768
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
 DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
@@ -1092,6 +1092,35 @@ class Topology:
         top_allocation = next(self.link_bandwidth_allocations.iter_by_benefit_desc())
         return best_oxc, top_allocation
 
+    # def _best_oxc_for_top_allocation(self, top_allocation: LinkBandwidthAllocation) -> OXC | None:
+    #     max_score = -1
+    #     best_oxc: OXC | None = None
+    #     for cur_oxc in self.iter_oxcs():
+    #         if not cur_oxc.check_link(top_allocation.frame_id_a, top_allocation.frame_id_b):
+    #             continue
+    #         scores = cur_oxc.score_link_bandwidth_allocations(
+    #             self.link_bandwidth_allocations
+    #         )
+    #         if scores == -1:
+    #             continue
+    #         if scores > max_score:
+    #             max_score = scores
+    #             best_oxc = cur_oxc
+    #     return best_oxc
+    #
+    # def _pick_best_oxc_and_top_allocation(
+    #         self,
+    # ) -> tuple[OXC, LinkBandwidthAllocation] | None:
+    #     """按堆中分配方案选最优 OXC 及其 Top-1 分配;不可连时返回 None."""
+    #     if len(self.link_bandwidth_allocations) == 0:
+    #         return None
+    #     top_allocation = next(self.link_bandwidth_allocations.iter_by_benefit_desc())
+    #     best_oxc = self._best_oxc_for_top_allocation(top_allocation)
+    #     if best_oxc is not None:
+    #         return best_oxc, top_allocation
+    #     self.link_bandwidth_allocations.pop_max()
+    #     return self._pick_best_oxc_and_top_allocation()
+
     def _commit_link_allocation(
         self, target_oxc: OXC, allocation: LinkBandwidthAllocation
     ) -> None:
@@ -1121,6 +1150,8 @@ class Topology:
             return None
         selected_oxc, top_allocation = picked
         self._commit_link_allocation(selected_oxc, top_allocation)
+        if selected_oxc.oxc_id == 345 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 1:
+            print('debug')
         for task in self.iter_tasks():
             instance_time_s = self.task_instance_time_s.get(task.name)
             if instance_time_s is None:
@@ -1213,6 +1244,12 @@ class Topology:
         pair = _normalize_frame_pair(frame_id_a, frame_id_b)
         remaining[pair] = remaining.get(pair, 0) - 1
 
+    def _oxc_connectable_frame_pairs(self) -> set[tuple[int, int]]:
+        connectable: set[tuple[int, int]] = set()
+        for cur_oxc in self.iter_oxcs():
+            connectable.update(cur_oxc.available_port_pairs())
+        return connectable
+
     def uniform(
         self,
         *,
@@ -1243,7 +1280,8 @@ class Topology:
         self.preprocess_traffic_links()
         remaining = self._init_frame_pair_remaining_capacity(cap)
         while True:
-            connectable_frames = {pair for pair, rem in remaining.items() if rem > 0}
+            capacity_frames = {pair for pair, rem in remaining.items() if rem > 0}
+            connectable_frames = capacity_frames & self._oxc_connectable_frame_pairs()
             if not connectable_frames:
                 break
             self.link_bandwidth_allocations.clear()
@@ -1355,7 +1393,7 @@ def run_uniform_inter_frame_connection(
     """按 Topology.uniform 在框对连接数上限内贪心建内部链并分摊带宽."""
     topo.uniform(
         max_links_per_pair=max_links_per_pair,
-        switch_oxc_ports=switch_oxc_ports,
+        switch_oxc_ports=256,
     )
 
 

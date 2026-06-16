@@ -25,7 +25,7 @@ NUM_OXCS_DEFAULT = 64
 PLANES_PER_SWITCH = 8
 PORTS_PER_PLANE = 64
 OXCS_PER_PLANE = 8
-PORTS_PER_PLANE_ON_OXC_SWITCH = 8
+PORTS_PER_PLANE_ON_OXC_SWITCH = 4
 SWITCH_PORTS_TO_CARDS = PLANES_PER_SWITCH * PORTS_PER_PLANE
 SWITCH_PORTS_TO_OXC = SWITCH_PORTS_TO_CARDS
 SWITCH_PORT_COUNT = SWITCH_PORTS_TO_CARDS + SWITCH_PORTS_TO_OXC
@@ -42,9 +42,9 @@ def switch_id_for_frame(frame_id: int, *, num_frames: int, cards_per_frame: int)
     return num_frames * cards_per_frame + frame_id
 
 
-def switch_port_for_plane_card(plane: int, card_index: int) -> int:
+def switch_port_for_plane_card(plane: int, card_index: int, cards_per_frame: int) -> int:
     """平面 p、框内卡下标 c -> 交换机本地端口 [0, 511]."""
-    return plane * PORTS_PER_PLANE + card_index
+    return plane * cards_per_frame + card_index
 
 
 def switch_port_for_oxc(
@@ -54,8 +54,8 @@ def switch_port_for_oxc(
 ) -> int:
     """平面 p、OXC 链路 lane、平面内偏移(0..7) -> 各框交换机上相同的 OXC 侧端口号."""
     return (
-        SWITCH_PORTS_TO_CARDS
-        + plane * PORTS_PER_PLANE
+        768
+        + plane * 32
         + lane * PORTS_PER_PLANE_ON_OXC_SWITCH
         + lane_offset
     )
@@ -93,7 +93,7 @@ def build_switch_for_frame(
     port_links: dict[int, ConnInfo] = {}
     for plane in range(PLANES_PER_SWITCH):
         for card_index in range(cards_per_frame):
-            local_port = switch_port_for_plane_card(plane, card_index)
+            local_port = switch_port_for_plane_card(plane, card_index, cards_per_frame)
             node_id = card_node_id(frame_id, card_index, cards_per_frame=cards_per_frame)
             port_links[local_port] = ConnInfo(node_id=node_id, node_port=plane)
     return Switch(
