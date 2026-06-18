@@ -1,7 +1,8 @@
 {
   "topology": {
     "num_frames": 4,
-    "cards_per_frame": 64
+    "cards_per_frame": 64,
+    "convergence_ratio": "1:1"
   },
   "tasks": [
     {

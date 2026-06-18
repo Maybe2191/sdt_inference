@@ -1,20 +1,23 @@
 """
 按平面/框规模生成默认拓扑:GPU、交换机、OXC 及端口连接.
 
-编号约定(默认每框 64 张卡):
+编号约定(默认每框 64 张卡、收敛比 1:1):
 - 卡(节点)号:0 .. cards_per_frame * num_frames - 1,框 f 上卡为 f*cards_per_frame + c
 - 交换机 id:num_frames*cards_per_frame .. +num_frames-1,与框一一对应
-- OXC id:从 num_frames*cards_per_frame+num_frames 起(默认 64 台),端口数 num_frames*8
+- OXC id:从 num_frames*cards_per_frame+num_frames 起(默认 64 台)
 
-交换机共 1024 口:0-511 接卡(8 平面 × 每平面 64 卡,node_port=平面号),512-1023 接 OXC.
+交换机总口数 = 8*cards_per_frame + OXC 侧口数;OXC 侧口数由 convergence_ratio 决定.
+例如 cards_per_frame=64、1:1 时 NPU 512 + OXC 512 = 1024;
+cards_per_frame=96、3:1 时 NPU 768 + OXC 256 = 1024.
 
 OXC:oxc_id=oxc_id_base+8p+k;oxc_id_base=num_frames*cards_per_frame+num_frames.
-每台 OXC(平面 p、链路 k)在各框交换机上共用 OXC 口 512+p*64+k*8..+7(每平面 8 台各 8 口);
-OXC 口 f*8..f*8+7 接框 f 交换机(64*n+f) 的上述口;OXC 内部连接不由本模块配置.
+每台 OXC(平面 p、链路 k)在各框交换机上共用对应 OXC 口段;OXC 内部连接不由本模块配置.
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from algorithm import Frame, Topology, wire_switch_oxc_port_links
@@ -23,13 +26,106 @@ from switch import ConnInfo, DEFAULT_SWITCH_BANDWIDTH, OXC, Switch
 CARDS_PER_FRAME_DEFAULT = 64
 NUM_OXCS_DEFAULT = 64
 PLANES_PER_SWITCH = 8
-PORTS_PER_PLANE = 64
 OXCS_PER_PLANE = 8
-PORTS_PER_PLANE_ON_OXC_SWITCH = 8
-SWITCH_PORTS_TO_CARDS = PLANES_PER_SWITCH * PORTS_PER_PLANE
+DEFAULT_CONVERGENCE_RATIO = "1:1"
+DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
+
+# 64 卡、1:1 收敛时的默认端口划分(兼容旧常量引用).
+SWITCH_PORTS_TO_CARDS = PLANES_PER_SWITCH * CARDS_PER_FRAME_DEFAULT
 SWITCH_PORTS_TO_OXC = SWITCH_PORTS_TO_CARDS
 SWITCH_PORT_COUNT = SWITCH_PORTS_TO_CARDS + SWITCH_PORTS_TO_OXC
-DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
+
+
+@dataclass(frozen=True)
+class ConvergenceRatio:
+    """Switch 上 NPU 侧与 OXC 侧端口数之比,如 3:1 表示 NPU:OXC = 768:256."""
+
+    npu_ports_part: int
+    oxc_ports_part: int
+
+    def __post_init__(self) -> None:
+        if self.npu_ports_part <= 0 or self.oxc_ports_part <= 0:
+            raise ValueError(
+                "convergence ratio parts must be positive, "
+                f"got {self.npu_ports_part}:{self.oxc_ports_part}"
+            )
+
+
+@dataclass(frozen=True)
+class SwitchPortLayout:
+    """由 cards_per_frame 与 convergence_ratio 推导的交换机端口划分."""
+
+    cards_per_frame: int
+    convergence: ConvergenceRatio
+
+    @property
+    def switch_ports_to_npu(self) -> int:
+        return PLANES_PER_SWITCH * self.cards_per_frame
+
+    @property
+    def switch_ports_to_oxc(self) -> int:
+        return (
+            self.switch_ports_to_npu
+            * self.convergence.oxc_ports_part
+            // self.convergence.npu_ports_part
+        )
+
+    @property
+    def switch_port_count(self) -> int:
+        return self.switch_ports_to_npu + self.switch_ports_to_oxc
+
+    @property
+    def ports_per_plane_on_oxc(self) -> int:
+        return self.switch_ports_to_oxc // PLANES_PER_SWITCH
+
+    @property
+    def ports_per_lane_on_oxc(self) -> int:
+        return self.ports_per_plane_on_oxc // OXCS_PER_PLANE
+
+
+_CONVERGENCE_RATIO_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
+
+
+def parse_convergence_ratio(value: str | ConvergenceRatio) -> ConvergenceRatio:
+    """解析 task_config 中的 convergence_ratio,如 ``3:1`` 或 ``3: 1``."""
+    if isinstance(value, ConvergenceRatio):
+        return value
+    match = _CONVERGENCE_RATIO_RE.match(value)
+    if match is None:
+        raise ValueError(
+            f"convergence_ratio must look like '3:1', got {value!r}"
+        )
+    return ConvergenceRatio(int(match.group(1)), int(match.group(2)))
+
+
+def compute_switch_port_layout(
+    cards_per_frame: int,
+    convergence_ratio: str | ConvergenceRatio = DEFAULT_CONVERGENCE_RATIO,
+) -> SwitchPortLayout:
+    """根据每框卡数与收敛比计算 Switch 端口划分."""
+    if cards_per_frame <= 0:
+        raise ValueError(f"cards_per_frame must be positive, got {cards_per_frame}")
+    layout = SwitchPortLayout(
+        cards_per_frame=cards_per_frame,
+        convergence=parse_convergence_ratio(convergence_ratio),
+    )
+    if layout.switch_ports_to_oxc <= 0:
+        raise ValueError(
+            f"convergence_ratio {layout.convergence.npu_ports_part}:"
+            f"{layout.convergence.oxc_ports_part} yields non-positive OXC ports "
+            f"for cards_per_frame={cards_per_frame}"
+        )
+    if layout.switch_ports_to_oxc % PLANES_PER_SWITCH != 0:
+        raise ValueError(
+            f"OXC port count {layout.switch_ports_to_oxc} must divide evenly by "
+            f"{PLANES_PER_SWITCH} planes"
+        )
+    if layout.ports_per_plane_on_oxc % OXCS_PER_PLANE != 0:
+        raise ValueError(
+            f"OXC ports per plane {layout.ports_per_plane_on_oxc} must divide evenly "
+            f"by {OXCS_PER_PLANE} lanes"
+        )
+    return layout
 
 
 def card_node_id(frame_id: int, card_index: int, *, cards_per_frame: int) -> int:
@@ -42,21 +138,28 @@ def switch_id_for_frame(frame_id: int, *, num_frames: int, cards_per_frame: int)
     return num_frames * cards_per_frame + frame_id
 
 
-def switch_port_for_plane_card(plane: int, card_index: int) -> int:
-    """平面 p、框内卡下标 c -> 交换机本地端口 [0, 511]."""
-    return plane * PORTS_PER_PLANE + card_index
+def switch_port_for_plane_card(
+    plane: int,
+    card_index: int,
+    *,
+    cards_per_frame: int,
+) -> int:
+    """平面 p、框内卡下标 c -> 交换机 NPU 侧本地端口."""
+    return plane * cards_per_frame + card_index
 
 
 def switch_port_for_oxc(
     plane: int,
     lane: int,
     lane_offset: int,
+    *,
+    layout: SwitchPortLayout,
 ) -> int:
-    """平面 p、OXC 链路 lane、平面内偏移(0..7) -> 各框交换机上相同的 OXC 侧端口号."""
+    """平面 p、OXC 链路 lane、lane 内偏移 -> 各框交换机上相同的 OXC 侧端口号."""
     return (
-        SWITCH_PORTS_TO_CARDS
-        + plane * PORTS_PER_PLANE
-        + lane * PORTS_PER_PLANE_ON_OXC_SWITCH
+        layout.switch_ports_to_npu
+        + plane * layout.ports_per_plane_on_oxc
+        + lane * layout.ports_per_lane_on_oxc
         + lane_offset
     )
 
@@ -83,22 +186,25 @@ def build_switch_for_frame(
     frame_id: int,
     *,
     num_frames: int,
-    cards_per_frame: int = CARDS_PER_FRAME_DEFAULT,
-    switch_port_count: int = SWITCH_PORT_COUNT,
+    layout: SwitchPortLayout,
 ) -> Switch:
-    """单框交换机:1024 口;[0,511] 接卡,[512,1023] 接 OXC(由 wire_switch_oxc_port_links 写入)."""
+    """单框交换机:NPU 侧接卡,OXC 侧由 wire_switch_oxc_port_links 写入."""
     sid = switch_id_for_frame(
-        frame_id, num_frames=num_frames, cards_per_frame=cards_per_frame
+        frame_id, num_frames=num_frames, cards_per_frame=layout.cards_per_frame
     )
     port_links: dict[int, ConnInfo] = {}
     for plane in range(PLANES_PER_SWITCH):
-        for card_index in range(cards_per_frame):
-            local_port = switch_port_for_plane_card(plane, card_index)
-            node_id = card_node_id(frame_id, card_index, cards_per_frame=cards_per_frame)
+        for card_index in range(layout.cards_per_frame):
+            local_port = switch_port_for_plane_card(
+                plane, card_index, cards_per_frame=layout.cards_per_frame
+            )
+            node_id = card_node_id(
+                frame_id, card_index, cards_per_frame=layout.cards_per_frame
+            )
             port_links[local_port] = ConnInfo(node_id=node_id, node_port=plane)
     return Switch(
         switch_id=sid,
-        port_count=switch_port_count,
+        port_count=layout.switch_port_count,
         port_links=port_links,
         bandwidth=DEFAULT_FRAME_SWITCH_BANDWIDTH,
     )
@@ -109,27 +215,31 @@ def build_oxc_for_plane_lane(
     lane: int,
     *,
     num_frames: int,
-    cards_per_frame: int = CARDS_PER_FRAME_DEFAULT,
+    layout: SwitchPortLayout,
 ) -> OXC:
     """
     单台 OXC(平面 plane、链路 lane).
 
-    对每个框 attach 8 条:OXC 口 f*8..f*8+7 接该框交换机 OXC 口
-    512+p*64+lane*8..+7(各框端口号相同).不配置 OXC 内部连接矩阵.
+    对每个框 attach ports_per_lane_on_oxc 条,接该框交换机 OXC 口段(各框端口号相同).
+    不配置 OXC 内部连接矩阵.
     """
+    cards_per_frame = layout.cards_per_frame
     oxc_id = oxc_id_for_plane_lane(
         plane, lane, num_frames=num_frames, cards_per_frame=cards_per_frame
     )
-    port_count = num_frames * PORTS_PER_PLANE_ON_OXC_SWITCH
+    ports_per_lane = layout.ports_per_lane_on_oxc
+    port_count = num_frames * ports_per_lane
     attachments: dict[int, ConnInfo] = {}
 
     for frame_id in range(num_frames):
         sw_id = switch_id_for_frame(
             frame_id, num_frames=num_frames, cards_per_frame=cards_per_frame
         )
-        for lane_offset in range(PORTS_PER_PLANE_ON_OXC_SWITCH):
-            oxc_port = frame_id * PORTS_PER_PLANE_ON_OXC_SWITCH + lane_offset
-            sw_port = switch_port_for_oxc(plane, lane, lane_offset)
+        for lane_offset in range(ports_per_lane):
+            oxc_port = frame_id * ports_per_lane + lane_offset
+            sw_port = switch_port_for_oxc(
+                plane, lane, lane_offset, layout=layout
+            )
             attachments[oxc_port] = ConnInfo(node_id=sw_id, node_port=sw_port)
 
     oxc = OXC(
@@ -150,6 +260,7 @@ def build_plane_mesh_topology(
     num_frames: int,
     *,
     cards_per_frame: int = CARDS_PER_FRAME_DEFAULT,
+    convergence_ratio: str | ConvergenceRatio = DEFAULT_CONVERGENCE_RATIO,
     num_oxcs: int = NUM_OXCS_DEFAULT,
 ) -> Topology:
     """
@@ -161,6 +272,8 @@ def build_plane_mesh_topology(
         框数 n.
     cards_per_frame:
         每框 GPU 数,默认 64;卡号 0 .. cards_per_frame*n-1.
+    convergence_ratio:
+        Switch 上 NPU:OXC 端口数之比,默认 ``1:1``.
     num_oxcs:
         OXC 数量,默认 64(=8 平面 × 每平面 8 台).
 
@@ -171,31 +284,31 @@ def build_plane_mesh_topology(
     """
     if num_frames <= 0:
         raise ValueError(f"num_frames must be positive, got {num_frames}")
-    if cards_per_frame <= 0:
-        raise ValueError(f"cards_per_frame must be positive, got {cards_per_frame}")
     if num_oxcs != NUM_OXCS_DEFAULT:
         raise ValueError(
             f"num_oxcs must be {NUM_OXCS_DEFAULT} for default plane/lane layout, "
             f"got {num_oxcs}"
         )
+    layout = compute_switch_port_layout(cards_per_frame, convergence_ratio)
     frames: dict[int, Frame] = {}
     for frame_id in range(num_frames):
-        sw = build_switch_for_frame(
-            frame_id, num_frames=num_frames, cards_per_frame=cards_per_frame
-        )
+        sw = build_switch_for_frame(frame_id, num_frames=num_frames, layout=layout)
         frames[frame_id] = Frame(frame_id=frame_id, switches=(sw,))
 
     oxcs: dict[int, OXC] = {}
     for plane in range(PLANES_PER_SWITCH):
         for lane in range(OXCS_PER_PLANE):
             oxc = build_oxc_for_plane_lane(
-                plane, lane, num_frames=num_frames, cards_per_frame=cards_per_frame
+                plane, lane, num_frames=num_frames, layout=layout
             )
             oxcs[oxc.oxc_id] = oxc
 
     wire_switch_oxc_port_links(frames, oxcs)
 
-    return Topology.from_mapping(frames=frames, oxcs=oxcs, tasks=None)
+    topo = Topology.from_mapping(frames=frames, oxcs=oxcs, tasks=None)
+    topo.switch_ports_to_cards = layout.switch_ports_to_npu
+    topo.switch_oxc_ports = layout.switch_ports_to_oxc
+    return topo
 
 
 def topology_links_output_path(
@@ -238,20 +351,30 @@ def print_topology_links(
 
 
 def describe_topology(
-    num_frames: int, *, cards_per_frame: int = CARDS_PER_FRAME_DEFAULT
+    num_frames: int,
+    *,
+    cards_per_frame: int = CARDS_PER_FRAME_DEFAULT,
+    convergence_ratio: str | ConvergenceRatio = DEFAULT_CONVERGENCE_RATIO,
 ) -> str:
     """返回拓扑编号与接线规则的简要说明."""
     n = num_frames
-    c = cards_per_frame
+    layout = compute_switch_port_layout(cards_per_frame, convergence_ratio)
+    c = layout.cards_per_frame
     lines = [
         f"框数 n={n}, 每框 {c} 卡, 卡号 [0, {n * c})",
-        f"交换机 id [{n * c}, {n * c + n}), 每框 1 台, {SWITCH_PORT_COUNT} 口",
+        f"收敛比 NPU:OXC = {layout.convergence.npu_ports_part}:"
+        f"{layout.convergence.oxc_ports_part}",
+        f"交换机 id [{n * c}, {n * c + n}), 每框 1 台, {layout.switch_port_count} 口 "
+        f"(NPU {layout.switch_ports_to_npu}, OXC {layout.switch_ports_to_oxc})",
         f"OXC id [{oxc_id_base(num_frames=n, cards_per_frame=c)}, "
         f"{oxc_id_base(num_frames=n, cards_per_frame=c) + NUM_OXCS_DEFAULT}), "
-        f"每台端口数 {n * PORTS_PER_PLANE_ON_OXC_SWITCH}",
-        "交换机 [0,511]: 口 p*64+c -> 卡 node_id;ConnInfo.node_port=平面 p",
-        "交换机 [512,1023]: 平面 p 内 OXC k 用口 512+p*64+k*8 .. +7(各框相同)",
-        "OXC: oxc_id=oxc_id_base+8p+k; 口 f*8..f*8+7 -> 框 f 交换机(同上端口号)",
+        f"每台端口数 {n * layout.ports_per_lane_on_oxc}",
+        f"交换机 [0,{layout.switch_ports_to_npu}): 口 p*{c}+c -> 卡 node_id;node_port=平面 p",
+        f"交换机 [{layout.switch_ports_to_npu},{layout.switch_port_count}): "
+        f"平面 p 内 OXC k 用口 "
+        f"{layout.switch_ports_to_npu}+p*{layout.ports_per_plane_on_oxc}+k*"
+        f"{layout.ports_per_lane_on_oxc} .. +{layout.ports_per_lane_on_oxc - 1}",
+        "OXC: oxc_id=oxc_id_base+8p+k; 口 f*lane_ports.. -> 框 f 交换机(同上端口号)",
         "OXC 内部连接: 不在此生成(由其它流程配置)",
     ]
     return "\n".join(lines)
@@ -269,6 +392,18 @@ if __name__ == "__main__":
         help="框数 (默认 4)",
     )
     parser.add_argument(
+        "-c",
+        "--cards-per-frame",
+        type=int,
+        default=CARDS_PER_FRAME_DEFAULT,
+        help="每框 GPU 数 (默认 64)",
+    )
+    parser.add_argument(
+        "--convergence-ratio",
+        default=DEFAULT_CONVERGENCE_RATIO,
+        help="Switch NPU:OXC 端口比 (默认 1:1)",
+    )
+    parser.add_argument(
         "-o",
         "--output-dir",
         type=Path,
@@ -277,8 +412,22 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    topo = build_plane_mesh_topology(args.num_frames)
-    out_path = topology_links_output_path(args.num_frames, output_dir=args.output_dir)
-    write_topology_links_to_file(topo, out_path)
-    print(describe_topology(args.num_frames))
+    topo = build_plane_mesh_topology(
+        args.num_frames,
+        cards_per_frame=args.cards_per_frame,
+        convergence_ratio=args.convergence_ratio,
+    )
+    out_path = topology_links_output_path(
+        args.num_frames,
+        cards_per_frame=args.cards_per_frame,
+        output_dir=args.output_dir,
+    )
+    write_topology_links_to_file(topo, out_path, cards_per_frame=args.cards_per_frame)
+    print(
+        describe_topology(
+            args.num_frames,
+            cards_per_frame=args.cards_per_frame,
+            convergence_ratio=args.convergence_ratio,
+        )
+    )
     print(f"连接清单已写入: {out_path.resolve()}")

@@ -156,26 +156,19 @@ class OXC:
         在已附着且能解析框号的 OXC 端口中,若存在分属两框且尚未连通的端口对,
         则计入该框对(同一框对只出现一次).无可连框对时返回空列表.
         """
-        attached_ports = sorted(self.port_switch_attachment)
-        frame_pairs: set[tuple[int, int]] = set()
-        for i, port_a in enumerate(attached_ports):
-            frame_a = self.switch_id_to_frame.get(
-                self.port_switch_attachment[port_a].node_id
-            )
-            if frame_a is None:
-                continue
-            for port_b in attached_ports[i + 1 :]:
-                frame_b = self.switch_id_to_frame.get(
-                    self.port_switch_attachment[port_b].node_id
-                )
-                if frame_b is None or frame_a == frame_b:
-                    continue
-                if not self.internal_link_matrix[port_a, port_b]:
-                    fa, fb = (
-                        (frame_a, frame_b) if frame_a < frame_b else (frame_b, frame_a)
-                    )
-                    frame_pairs.add((fa, fb))
-        return sorted(frame_pairs)
+        frame_ids = sorted(
+            {
+                fid
+                for conn in self.port_switch_attachment.values()
+                if (fid := self.switch_id_to_frame.get(conn.node_id)) is not None
+            }
+        )
+        frame_pairs: list[tuple[int, int]] = []
+        for i, frame_a in enumerate(frame_ids):
+            for frame_b in frame_ids[i + 1 :]:
+                if self.check_link(frame_a, frame_b):
+                    frame_pairs.append((frame_a, frame_b))
+        return frame_pairs
 
     def score_link_bandwidth_allocations(
         self, link_bandwidth_allocations: LinkBandwidthAllocationQueue

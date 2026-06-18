@@ -1,7 +1,7 @@
 """
 推理任务与池布放.
 
-约定:框号 = 节点号 % DEFAULT_FRAME_NODE_MODULUS;TTFT / TBT 单位为秒.
+约定:框号 = 节点号 // cards_per_frame(默认 64);TTFT / TBT 单位为秒.
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from typing import Iterable, Mapping, Sequence
 # sigmoid 标定:y = 1/ln((1-a)/a),默认 a=0.1
 DEFAULT_LOGIT_A: float = 0.1
 DEFAULT_LOGIT_DENOM_SCALE: float = 0.08
-DEFAULT_FRAME_NODE_MODULUS: int = 64
+DEFAULT_FRAME_NODE_MODULUS: int = 64  # 默认 cards_per_frame,兼容旧引用.
+DEFAULT_SLO_T_DEGRADATION_FACTOR: float = 1.0
 
 
 class InstanceTimeMode(Enum):
@@ -142,13 +143,17 @@ def sigmoid_from_limit_and_actual(
 
 def _merged_node_counts_by_pool_and_frame(
     placements: tuple[PoolPlacement, ...],
+    *,
+    cards_per_frame: int,
 ) -> dict[str, dict[int, int]]:
     """pool_id -> frame_id -> 节点数(多段同 pool 合并)."""
+    if cards_per_frame <= 0:
+        raise ValueError(f"cards_per_frame must be positive, got {cards_per_frame}")
     out: dict[str, dict[int, int]] = {}
     for p in placements:
         per = out.setdefault(p.pool_id, {})
         for node in p.nodes:
-            fid = node // DEFAULT_FRAME_NODE_MODULUS
+            fid = node // cards_per_frame
             per[fid] = per.get(fid, 0) + 1
     return out
 
@@ -302,6 +307,7 @@ class InferenceTask:
 
     name: str
     placements: tuple[PoolPlacement, ...]
+    cards_per_frame: int = DEFAULT_FRAME_NODE_MODULUS
 
     ttft_limit_s: float | None = None
     tbt_limit_s: float | None = None
@@ -336,7 +342,10 @@ class InferenceTask:
         self._init_bandwidth_and_data_volume()
 
     def _init_bandwidth_and_data_volume(self) -> None:
-        counts = _merged_node_counts_by_pool_and_frame(self.placements)
+        counts = _merged_node_counts_by_pool_and_frame(
+            self.placements,
+            cards_per_frame=self.cards_per_frame,
+        )
         allowed_ordered = self._allowed_ordered_conn_pool_pairs()
 
         bw: dict[tuple[str, str], dict[tuple[int, int], float]] = {}
@@ -533,7 +542,21 @@ class InferenceTask:
         ttft_c = self.current_ttft if ttft is None else ttft
         tbt_c = self.current_tbt if tbt is None else tbt
         return (
-            tbt_c.total_s(self.model_layers) * (self.output_tokens - 1) + ttft_c.total_s()
+            tbt_c.total_s(self.model_layers) * (self.output_tokens - 1)
+            + ttft_c.total_s()
+        )
+
+    def _satisfies_slo_limits(self, ttft: TTFTComponents, tbt: TBTComponents) -> bool:
+        """本用例 ttft/tbt 是否同时满足 TTFT/TBT 门限."""
+        if self.ttft_limit_s is None or self.tbt_limit_s is None:
+            raise ValueError("ttft_limit_s and tbt_limit_s must be set")
+        ttft_s = ttft.total_s()
+        tbt_s = tbt.total_s(self.model_layers)
+        return (
+            math.isfinite(ttft_s)
+            and math.isfinite(tbt_s)
+            and ttft_s <= self.ttft_limit_s
+            and tbt_s <= self.tbt_limit_s
         )
 
     def compute_bandwidth_growth_marginal_benefit(
@@ -545,6 +568,8 @@ class InferenceTask:
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
         task_instance_time_s: Mapping[str, float] | None = None,
+        apply_slo_t_degradation: bool = False,
+        slo_t_degradation_factor: float = DEFAULT_SLO_T_DEGRADATION_FACTOR,
     ) -> tuple[float, float]:
         """
         带宽增长边际效益的分子与分母.
@@ -554,6 +579,7 @@ class InferenceTask:
         - t: ACTUAL 模式下为全部用例实例时间的最大值,
           本用例取给定带宽表算出的 ttft/tbt,其余用例取 task_instance_time_s;
           LIMIT 模式下为 fixed_instance_time_s(全实例门限时间的最大值).
+          本用例 SLO 未满足时整段 t 乘以 slo_t_degradation_factor;
         原边际效益为 Nr / t.
         """
         if self.ttft_limit_s is None or self.tbt_limit_s is None:
@@ -566,7 +592,10 @@ class InferenceTask:
         ttft_s = next_ttft.total_s()
         next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
         next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
-
+        if ttft_s <= self.ttft_limit_s:
+            next_sigmod_ttft = 1.0
+        if tbt_s <= self.tbt_limit_s:
+            next_sigmod_tbt = 1.0
         if tbt_s <= 0.0:
             raise ValueError(f"TBT must be positive, got {tbt_s}")
         gamma_r = self.output_tokens * self.batch_size
@@ -582,6 +611,10 @@ class InferenceTask:
             t = self._max_instance_time_s_for_marginal_benefit(
                 next_ttft, next_tbt, task_instance_time_s or {}
             )
+            if apply_slo_t_degradation and not self._satisfies_slo_limits(
+                next_ttft, next_tbt
+            ):
+                t *= slo_t_degradation_factor
         return nr, t
 
     def _max_instance_time_s_for_marginal_benefit(
@@ -697,7 +730,8 @@ class InferenceTask:
     ) -> dict[tuple[str, str], dict[tuple[int, int], float]]:
         """预览:delta 独占分配给 pool_od 在 directed_from→directed_to 上."""
         bw = {
-            pod: dict(inner) for pod, inner in self.bandwidth_by_ordered_pool_pair.items()
+            pod: dict(inner)
+            for pod, inner in self.bandwidth_by_ordered_pool_pair.items()
         }
         if delta == 0.0:
             return bw
@@ -731,9 +765,13 @@ class InferenceTask:
             "fixed_instance_time_s": fixed_instance_time_s,
             "task_instance_time_s": task_instance_time_s,
         }
+        stage_time_kwargs = {
+            **time_kwargs,
+            "apply_slo_t_degradation": True,
+        }
         current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
             self.bandwidth_by_ordered_pool_pair,
-            **time_kwargs,
+            **stage_time_kwargs,
         )
         updated_time_kwargs = self._time_kwargs_with_bandwidth_instance_time(
             updated_bandwidth,
@@ -744,6 +782,7 @@ class InferenceTask:
         updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
             updated_bandwidth,
             **updated_time_kwargs,
+            apply_slo_t_degradation=True,
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t
@@ -803,6 +842,7 @@ class InferenceTask:
         name: str,
         pool_to_nodes: Mapping[str, Sequence[int]],
         *,
+        cards_per_frame: int = DEFAULT_FRAME_NODE_MODULUS,
         ttft_limit_s: float | None = None,
         tbt_limit_s: float | None = None,
         input_tokens: int | None = None,
@@ -822,6 +862,7 @@ class InferenceTask:
         return cls(
             name,
             placements,
+            cards_per_frame,
             ttft_limit_s,
             tbt_limit_s,
             input_tokens,

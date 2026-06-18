@@ -221,7 +221,11 @@ def _parse_pool_placements(task_cfg: Mapping[str, object]) -> dict[str, tuple[in
     return pool_to_nodes
 
 
-def build_task_from_entry(task_cfg: Mapping[str, object]) -> InferenceTask:
+def build_task_from_entry(
+    task_cfg: Mapping[str, object],
+    *,
+    cards_per_frame: int = DEFAULT_FRAME_NODE_MODULUS,
+) -> InferenceTask:
     """从 tasks 数组中的单条配置构建 InferenceTask."""
     model_cfg = task_cfg["data_volume"]["model"]  # type: ignore[index]
     if not isinstance(model_cfg, Mapping):
@@ -258,6 +262,7 @@ def build_task_from_entry(task_cfg: Mapping[str, object]) -> InferenceTask:
     return InferenceTask.from_mapping(
         str(task_cfg["name"]),
         pool_to_nodes,
+        cards_per_frame=cards_per_frame,
         ttft_limit_s=float(task_cfg["ttft_limit_s"]),  # type: ignore[arg-type]
         tbt_limit_s=float(task_cfg["tbt_limit_s"]),  # type: ignore[arg-type]
         input_tokens=input_tokens,
@@ -298,6 +303,10 @@ def build_topology_from_task_config(
         raise ValueError("task_config: 'topology' must be an object")
     num_frames = int(topo_cfg["num_frames"])  # type: ignore[arg-type]
     cards_per_frame = int(topo_cfg["cards_per_frame"])  # type: ignore[arg-type]
+    convergence_ratio_raw = topo_cfg.get("convergence_ratio", "1:1")
+    from topology_builder import parse_convergence_ratio
+
+    convergence_ratio = parse_convergence_ratio(str(convergence_ratio_raw))
 
     output_path: Path | None = None
     if output_dir is not None:
@@ -312,6 +321,7 @@ def build_topology_from_task_config(
     topo, out_path = build_topology_from_builder(
         num_frames,
         cards_per_frame=cards_per_frame,
+        convergence_ratio=convergence_ratio,
         output_path=output_path,
     )
     return topo, out_path, num_frames, cards_per_frame
@@ -525,6 +535,8 @@ class Topology:
     link_allocation_top_k: int = 10
     instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
     task_instance_time_s: dict[str, float] = field(default_factory=dict)
+    switch_ports_to_cards: int = SWITCH_CARD_PORT_END
+    switch_oxc_ports: int = SWITCH_CARD_PORT_END
     run_output: AlgorithmRunOutput | None = field(default=None, repr=False, compare=False)
     link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(
         default_factory=lambda: LinkBandwidthAllocationQueue(10),
@@ -797,10 +809,13 @@ class Topology:
 
         sum(各 task 的 Nr) / max(各 task 的 t);无任务或 max(t)<=0 时返回 0.
         t 由 instance_time_mode 决定: ACTUAL 取各用例 max(t)(本用例实时 ttft/tbt,
-        其余用例取 Topology.task_instance_time_s);LIMIT 取全实例门限时间最大值.
+        其余用例取 Topology.task_instance_time_s),本用例 SLO 未满足时整段 t 乘劣化系数;
+        LIMIT 取全实例门限时间最大值.
         frame_id_a/b 保留供调用方标识链路上下文,不参与聚合范围.
         """
         time_kwargs = self._marginal_benefit_time_kwargs()
+        if self.instance_time_mode is not InstanceTimeMode.LIMIT:
+            time_kwargs = {**time_kwargs, "apply_slo_t_degradation": True}
         sum_nr = 0.0
         if self.instance_time_mode is InstanceTimeMode.LIMIT:
             max_t = self._fixed_limit_instance_time_s()
@@ -1213,11 +1228,18 @@ class Topology:
         pair = _normalize_frame_pair(frame_id_a, frame_id_b)
         remaining[pair] = remaining.get(pair, 0) - 1
 
+    def _oxc_connectable_frame_pairs(self) -> set[tuple[int, int]]:
+        connectable: set[tuple[int, int]] = set()
+        for cur_oxc in self.iter_oxcs():
+            connectable.update(cur_oxc.available_port_pairs())
+        return connectable
+
+
     def uniform(
         self,
         *,
         max_links_per_pair: int | None = None,
-        switch_oxc_ports: int = SWITCH_CARD_PORT_END,
+        switch_oxc_ports: int | None = None,
     ) -> None:
         """
         均匀框间建链(贪心模板):流程与 oxc 相同,但每框对连接数有上限.
@@ -1230,11 +1252,16 @@ class Topology:
         max_links_per_pair 默认按 uniform_max_links_per_frame_pair(框数) 计算.
         """
         num_frames = len(self.frames)
+        oxc_ports = (
+            self.switch_oxc_ports
+            if switch_oxc_ports is None
+            else switch_oxc_ports
+        )
         cap = (
             max_links_per_pair
             if max_links_per_pair is not None
             else uniform_max_links_per_frame_pair(
-                num_frames, switch_oxc_ports=switch_oxc_ports
+                num_frames, switch_oxc_ports=oxc_ports
             )
         )
         if cap <= 0:
@@ -1243,7 +1270,8 @@ class Topology:
         self.preprocess_traffic_links()
         remaining = self._init_frame_pair_remaining_capacity(cap)
         while True:
-            connectable_frames = {pair for pair, rem in remaining.items() if rem > 0}
+            capacity_frames = {pair for pair, rem in remaining.items() if rem > 0}
+            connectable_frames = capacity_frames & self._oxc_connectable_frame_pairs()
             if not connectable_frames:
                 break
             self.link_bandwidth_allocations.clear()
@@ -1350,7 +1378,7 @@ def run_uniform_inter_frame_connection(
     topo: Topology,
     *,
     max_links_per_pair: int | None = None,
-    switch_oxc_ports: int = SWITCH_CARD_PORT_END,
+    switch_oxc_ports: int | None = None,
 ) -> None:
     """按 Topology.uniform 在框对连接数上限内贪心建内部链并分摊带宽."""
     topo.uniform(
@@ -1375,6 +1403,7 @@ def build_topology_from_builder(
     num_frames: int,
     *,
     cards_per_frame: int = 64,
+    convergence_ratio: str | object = "1:1",
     output_path: Path | None = None,
 ) -> tuple[Topology, Path]:
     """
@@ -1388,7 +1417,11 @@ def build_topology_from_builder(
         write_topology_links_to_file,
     )
 
-    topo = build_plane_mesh_topology(num_frames, cards_per_frame=cards_per_frame)
+    topo = build_plane_mesh_topology(
+        num_frames,
+        cards_per_frame=cards_per_frame,
+        convergence_ratio=convergence_ratio,  # type: ignore[arg-type]
+    )
     out_path = (
         output_path
         if output_path is not None
@@ -1452,7 +1485,7 @@ def print_topology_connections(topo: Topology, *, file: object | None = None) ->
     import sys
 
     out = file if file is not None else sys.stdout
-    card_port_end = SWITCH_CARD_PORT_END
+    card_port_end = topo.switch_ports_to_cards
 
     def writeln(text: str = "") -> None:
         print(text, file=out)
@@ -1634,7 +1667,7 @@ def main() -> None:
         run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
 
         for entry in iter_task_entries(config):
-            task = build_task_from_entry(entry)
+            task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
             topo.add_task(task)
             # print_inference_task_summary(task, entry)
         topo.instance_time_mode = (
