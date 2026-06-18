@@ -15,7 +15,7 @@ from typing import Iterable, Mapping, Sequence
 DEFAULT_LOGIT_A: float = 0.1
 DEFAULT_LOGIT_DENOM_SCALE: float = 0.08
 DEFAULT_FRAME_NODE_MODULUS: int = 64
-DEFAULT_SLO_T_DEGRADATION_FACTOR: float = 5.0
+DEFAULT_SLO_T_DEGRADATION_FACTOR: float = 1.0
 
 
 class InstanceTimeMode(Enum):
@@ -583,7 +583,10 @@ class InferenceTask:
         ttft_s = next_ttft.total_s()
         next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
         next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
-
+        if ttft_s <= self.ttft_limit_s:
+            next_sigmod_ttft = 1
+        if tbt_s <= self.tbt_limit_s:
+            next_sigmod_tbt = 1
         if tbt_s <= 0.0:
             raise ValueError(f"TBT must be positive, got {tbt_s}")
         gamma_r = self.output_tokens * self.batch_size
