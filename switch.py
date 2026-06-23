@@ -12,10 +12,11 @@ Switch 通过 ConnInfo
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Iterator, Mapping
 
 if TYPE_CHECKING:
-    from algorithm import LinkBandwidthAllocationQueue
+    from algorithm import LinkBandwidthAllocation, LinkBandwidthAllocationQueue
 
 import numpy as np
 
@@ -171,14 +172,20 @@ class OXC:
         return frame_pairs
 
     def score_link_bandwidth_allocations(
-        self, link_bandwidth_allocations: LinkBandwidthAllocationQueue
+        self,
+        link_bandwidth_allocations: LinkBandwidthAllocationQueue,
+        *,
+        allocation_order: Sequence["LinkBandwidthAllocation"] | None = None,
     ) -> int:
         """
-        按 iter_by_benefit_desc 顺序评估分配堆.
+        按 allocation_order(或 iter_by_benefit_desc) 顺序评估分配堆.
         - -1:堆为空,或首条不可连接
         - >= 0:首条可连;分值=剩余条目优先级从高到低的可连接的数目
         """
-        allocations = list(link_bandwidth_allocations.iter_by_benefit_desc())
+        if allocation_order is not None:
+            allocations = list(allocation_order)
+        else:
+            allocations = list(link_bandwidth_allocations.iter_by_benefit_desc())
         if not allocations:
             return -1
         sim_matrix = self.internal_link_matrix.copy()

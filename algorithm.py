@@ -820,7 +820,7 @@ class Topology:
         if self.instance_time_mode is InstanceTimeMode.LIMIT:
             max_t = self._fixed_limit_instance_time_s()
             for task in self.iter_tasks():
-                nr, _ = task.compute_bandwidth_growth_marginal_benefit(
+                nr, _, _ = task.compute_bandwidth_growth_marginal_benefit(
                     task.bandwidth_by_ordered_pool_pair,
                     **time_kwargs,
                 )
@@ -828,7 +828,7 @@ class Topology:
         else:
             max_t = 0.0
             for task in self.iter_tasks():
-                nr, t = task.compute_bandwidth_growth_marginal_benefit(
+                nr, t, _ = task.compute_bandwidth_growth_marginal_benefit(
                     task.bandwidth_by_ordered_pool_pair,
                     **time_kwargs,
                 )
@@ -917,6 +917,23 @@ class Topology:
             (frame_id_a, frame_id_b),
             (frame_id_b, frame_id_a),
         )
+        bottleneck_names = self._bottleneck_task_names()
+
+        def _zero_effect_beats(
+            task_name: str,
+            t_reduction_s: float,
+            *,
+            best_name: str,
+            best_t_reduction_s: float,
+        ) -> bool:
+            """effect==0 时:优先瓶颈实例,同组内 t 缩短更多者优先."""
+            is_bottleneck = task_name in bottleneck_names
+            best_is_bottleneck = best_name in bottleneck_names
+            if is_bottleneck and not best_is_bottleneck:
+                return True
+            if not is_bottleneck and best_is_bottleneck:
+                return False
+            return t_reduction_s > best_t_reduction_s
 
         def best_on_edge(
             directed_from: int,
@@ -926,23 +943,39 @@ class Topology:
             best_task: InferenceTask | None = None
             best_pool_pair: tuple[str, str] | None = None
             best_effect = float("-inf")
+            best_t_reduction_s = 0.0
             for infer_task in self.iter_tasks():
                 for pool_od in sorted(
                     infer_task.pool_pairs_with_traffic_on_directed_edge(
                         directed_from, directed_to
                     )
                 ):
-                    effect = infer_task.get_conn_effect_for_directed_stage(
+                    stage_effect = infer_task.get_conn_effect_for_directed_stage(
                         directed_from,
                         directed_to,
                         pool_od,
                         unit_bandwidth,
                         **edge_time_kwargs,
                     )
+                    effect = stage_effect.effect
+                    t_reduction_s = stage_effect.t_reduction_s
                     if effect > best_effect:
                         best_effect = effect
+                        best_t_reduction_s = t_reduction_s
                         best_task = infer_task
                         best_pool_pair = pool_od
+                    elif effect == best_effect == 0.0 and best_task is not None:
+                        if _zero_effect_beats(
+                            infer_task.name,
+                            t_reduction_s,
+                            best_name=best_task.name,
+                            best_t_reduction_s=best_t_reduction_s,
+                        ):
+                            best_t_reduction_s = t_reduction_s
+                            best_task = infer_task
+                            best_pool_pair = pool_od
+            if best_task is not None and best_effect == 0.0:
+                best_effect = best_t_reduction_s
             return best_task, best_pool_pair, best_effect
 
         assignments: list[BandwidthUnitAssignment] = []
@@ -1085,17 +1118,82 @@ class Topology:
                 return True
         return False
 
+    def _bottleneck_task_names(self) -> frozenset[str]:
+        """完成时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
+        times = dict(self.task_instance_time_s)
+        for task in self.iter_tasks():
+            if task.name not in times:
+                times[task.name] = self._update_task_instance_time(task.name)
+        if not times:
+            return frozenset()
+        max_t = max(times.values())
+        return frozenset(name for name, t in times.items() if t == max_t)
+
+    def _allocation_bottleneck_sort_key(
+        self, allocation: LinkBandwidthAllocation, bottleneck_names: frozenset[str]
+    ) -> tuple[int, int, float]:
+        """
+        全零边际效益时的链路排序键(越大越优先).
+
+        对任意并列瓶颈:分配含任一瓶颈 > 任一瓶颈在该框对上有流量 >
+        各瓶颈 assignment 的 marginal_effect 之和.
+        """
+        if not bottleneck_names:
+            return (0, 0, 0.0)
+        fa, fb = allocation.frame_id_a, allocation.frame_id_b
+        in_assignments = int(
+            any(a.task_name in bottleneck_names for a in allocation.assignments)
+        )
+        has_traffic = 0
+        for name in bottleneck_names:
+            task = self.task_at(name)
+            if task is None:
+                continue
+            if task.pool_pairs_with_traffic_on_directed_edge(
+                fa, fb
+            ) or task.pool_pairs_with_traffic_on_directed_edge(fb, fa):
+                has_traffic = 1
+                break
+        bottleneck_effect = sum(
+            a.marginal_effect
+            for a in allocation.assignments
+            if a.task_name in bottleneck_names
+        )
+        return (in_assignments, has_traffic, bottleneck_effect)
+
+    def _link_allocations_for_scoring(self) -> list[LinkBandwidthAllocation]:
+        """
+        供 OXC 评分与建链使用的链路分配顺序.
+
+        若堆内全部 total_marginal_benefit 为 0,则优先选能影响任一瓶颈实例的链路.
+        """
+        allocations = list(self.link_bandwidth_allocations.iter_by_benefit_desc())
+        if not allocations:
+            return allocations
+        if max(a.total_marginal_benefit for a in allocations) > 0.0:
+            return allocations
+        bottleneck_names = self._bottleneck_task_names()
+        if not bottleneck_names:
+            return allocations
+        return sorted(
+            allocations,
+            key=lambda a: self._allocation_bottleneck_sort_key(a, bottleneck_names),
+            reverse=True,
+        )
+
     def _pick_best_oxc_and_top_allocation(
         self,
     ) -> tuple[OXC, LinkBandwidthAllocation] | None:
         """按堆中分配方案选最优 OXC 及其 Top-1 分配;不可连时返回 None."""
-        if len(self.link_bandwidth_allocations) == 0:
+        ordered = self._link_allocations_for_scoring()
+        if not ordered:
             return None
         max_score = -1
         best_oxc: OXC | None = None
         for cur_oxc in self.iter_oxcs():
             scores = cur_oxc.score_link_bandwidth_allocations(
-                self.link_bandwidth_allocations
+                self.link_bandwidth_allocations,
+                allocation_order=ordered,
             )
             if scores == -1:
                 continue
@@ -1104,8 +1202,7 @@ class Topology:
                 best_oxc = cur_oxc
         if best_oxc is None:
             return None
-        top_allocation = next(self.link_bandwidth_allocations.iter_by_benefit_desc())
-        return best_oxc, top_allocation
+        return best_oxc, ordered[0]
 
     def _commit_link_allocation(
         self, target_oxc: OXC, allocation: LinkBandwidthAllocation
@@ -1135,6 +1232,8 @@ class Topology:
         if picked is None:
             return None
         selected_oxc, top_allocation = picked
+        if selected_oxc.oxc_id == 199 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 2:
+            print('debug')
         self._commit_link_allocation(selected_oxc, top_allocation)
         for task in self.iter_tasks():
             instance_time_s = self.task_instance_time_s.get(task.name)

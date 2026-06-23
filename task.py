@@ -170,6 +170,14 @@ class ConnEffectCheck:
 
 
 @dataclass(frozen=True)
+class DirectedStageConnEffect:
+    """单阶段连边效应:边际收益 effect 与 max(t) 缩短量 t_reduction_s(秒)."""
+
+    effect: float
+    t_reduction_s: float
+
+
+@dataclass(frozen=True)
 class PoolPlacement:
     """单池在节点上的布放."""
 
@@ -570,7 +578,7 @@ class InferenceTask:
         task_instance_time_s: Mapping[str, float] | None = None,
         apply_slo_t_degradation: bool = False,
         slo_t_degradation_factor: float = DEFAULT_SLO_T_DEGRADATION_FACTOR,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float]:
         """
         带宽增长边际效益的分子与分母.
 
@@ -615,7 +623,7 @@ class InferenceTask:
                 next_ttft, next_tbt
             ):
                 t *= slo_t_degradation_factor
-        return nr, t
+        return nr, t, self.instance_time_s(next_ttft, next_tbt)
 
     def _max_instance_time_s_for_marginal_benefit(
         self,
@@ -750,13 +758,18 @@ class InferenceTask:
         instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL,
         fixed_instance_time_s: float | None = None,
         task_instance_time_s: Mapping[str, float] | None = None,
-    ) -> float:
-        """单有序框边、单通信阶段独占带宽增量下的边际收益."""
+    ) -> DirectedStageConnEffect:
+        """
+        单有序框边、单通信阶段独占带宽增量下的边际收益与 max(t) 缩短量.
+
+        effect = (updated_nr/updated_t - current_nr/current_t) / bandwidth;
+        t_reduction_s = current_t - updated_t.
+        """
         assert bandwidth > 0.0
         if pool_od not in self.pool_pairs_with_traffic_on_directed_edge(
             directed_from, directed_to
         ):
-            return float("-inf")
+            return DirectedStageConnEffect(float("-inf"), 0.0)
         updated_bandwidth = self._bandwidth_after_directed_stage_share(
             directed_from, directed_to, pool_od, float(bandwidth)
         )
@@ -769,7 +782,7 @@ class InferenceTask:
             **time_kwargs,
             "apply_slo_t_degradation": True,
         }
-        current_nr, current_t = self.compute_bandwidth_growth_marginal_benefit(
+        current_nr, current_t, current_instance_time_s = self.compute_bandwidth_growth_marginal_benefit(
             self.bandwidth_by_ordered_pool_pair,
             **stage_time_kwargs,
         )
@@ -779,7 +792,7 @@ class InferenceTask:
             fixed_instance_time_s=fixed_instance_time_s,
             task_instance_time_s=task_instance_time_s,
         )
-        updated_nr, updated_t = self.compute_bandwidth_growth_marginal_benefit(
+        updated_nr, updated_t, updated_instance_time_s = self.compute_bandwidth_growth_marginal_benefit(
             updated_bandwidth,
             **updated_time_kwargs,
             apply_slo_t_degradation=True,
@@ -787,7 +800,9 @@ class InferenceTask:
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t
         marginal_gain = updated_marginal_benefit - current_marginal_benefit
-        return marginal_gain / float(bandwidth)
+        effect = marginal_gain / float(bandwidth)
+        t_reduction_s = current_instance_time_s - updated_instance_time_s
+        return DirectedStageConnEffect(effect, t_reduction_s)
 
     def apply_directed_stage_bandwidth(
         self,
