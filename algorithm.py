@@ -2,6 +2,7 @@
 拓扑与连边调度骨架:框,交换机,全局任务.
 
 拓扑连接清单由 topology_builder 生成;用例配置见 {cwd}/{task_name}/task_config.json.
+支持 --task-name=task1,task2 依次独立运行各用例目录.
 """
 
 from __future__ import annotations
@@ -173,6 +174,23 @@ def algorithm_output_filename(mode: str, t_mode: str) -> str:
 def resolve_algorithm_output_path(task_name: str, mode: str, t_mode: str) -> Path:
     """算法运行输出文件: {cwd}/{task_name}/algorithm_output_{mode}_{t_mode}.txt."""
     return resolve_task_dir(task_name) / algorithm_output_filename(mode, t_mode)
+
+
+def parse_task_names(task_names: str) -> list[str]:
+    """解析 --task-name,支持逗号分隔的多个用例目录名."""
+    names = [part.strip() for part in task_names.split(",")]
+    names = [name for name in names if name]
+    if not names:
+        raise ValueError("task-name must contain at least one suite name")
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in names:
+        if name in seen:
+            raise ValueError(f"duplicate task suite name {name!r}")
+        seen.add(name)
+        resolve_task_dir(name)
+        unique.append(name)
+    return unique
 
 
 class AlgorithmRunOutput:
@@ -1718,42 +1736,15 @@ def print_inference_task_summary(
             print(f"      ({fa} -> {fb}): {dv:.6g} Gb")
 
 
-def main() -> None:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="SDT 推理池化:拓扑与框间建链")
-    parser.add_argument(
-        "--task-name",
-        required=True,
-        metavar="NAME",
-        help="用例目录名(必填);读取 {cwd}/{NAME}/task_config.json",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=("oxc", "uniform"),
-        default="uniform",
-        help="框间建链策略: oxc 贪心迭代, uniform 每框对连接数有上限",
-    )
-    parser.add_argument(
-        "--t-mode",
-        choices=("actual", "limit"),
-        default="actual",
-        help=(
-            "实例时间 t: actual 用实时 TTFT/TBT; "
-            "limit 用全实例 ttft_limit+tbt_limit*(output_tokens-1) 的最大值"
-        ),
-    )
-    args = parser.parse_args()
-
-    task_dir = resolve_task_dir(args.task_name)
-    output_path = resolve_algorithm_output_path(
-        args.task_name, args.mode, args.t_mode
-    )
-    config_path = resolve_task_config_path(args.task_name)
+def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
+    """读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
+    task_dir = resolve_task_dir(task_name)
+    output_path = resolve_algorithm_output_path(task_name, mode, t_mode)
+    config_path = resolve_task_config_path(task_name)
     if not config_path.is_file():
         raise FileNotFoundError(
             f"config file not found: {config_path} "
-            f"(expected {args.task_name}/task_config.json under cwd={Path.cwd()})"
+            f"(expected {task_name}/task_config.json under cwd={Path.cwd()})"
         )
     config = load_task_config(config_path)
 
@@ -1768,16 +1759,15 @@ def main() -> None:
         for entry in iter_task_entries(config):
             task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
             topo.add_task(task)
-            # print_inference_task_summary(task, entry)
         topo.instance_time_mode = (
-            InstanceTimeMode.LIMIT if args.t_mode == "limit" else InstanceTimeMode.ACTUAL
+            InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
         )
         run_output.write_line(
-            f"=== inter-frame: {args.mode} "
-            f"(task={args.task_name}, frames={num_frames}, "
-            f"cards_per_frame={cards_per_frame}, t_mode={args.t_mode}) ==="
+            f"=== inter-frame: {mode} "
+            f"(task={task_name}, frames={num_frames}, "
+            f"cards_per_frame={cards_per_frame}, t_mode={t_mode}) ==="
         )
-        if args.mode == "oxc":
+        if mode == "oxc":
             run_oxc_inter_frame_connection(topo)
         else:
             run_uniform_inter_frame_connection(topo)
@@ -1807,6 +1797,42 @@ def main() -> None:
             for line in format_task_bandwidth_allocation_lines(task):
                 run_output.write_line(line)
         run_output.write_line(f"算法输出文件: {output_path.resolve()}")
+    return output_path
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="SDT 推理池化:拓扑与框间建链")
+    parser.add_argument(
+        "--task-name",
+        required=True,
+        metavar="NAME[,NAME...]",
+        help=(
+            "用例目录名(必填),多个用逗号分隔;依次独立运行各 "
+            "{cwd}/{NAME}/task_config.json"
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("oxc", "uniform"),
+        default="uniform",
+        help="框间建链策略: oxc 贪心迭代, uniform 每框对连接数有上限",
+    )
+    parser.add_argument(
+        "--t-mode",
+        choices=("actual", "limit"),
+        default="actual",
+        help=(
+            "实例时间 t: actual 用实时 TTFT/TBT; "
+            "limit 用全实例 ttft_limit+tbt_limit*(output_tokens-1) 的最大值"
+        ),
+    )
+    args = parser.parse_args()
+
+    task_names = parse_task_names(args.task_name)
+    for task_name in task_names:
+        run_task_suite(task_name, mode=args.mode, t_mode=args.t_mode)
 
 
 if __name__ == "__main__":
