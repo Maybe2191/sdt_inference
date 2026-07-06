@@ -176,11 +176,14 @@ class OXC:
         link_bandwidth_allocations: LinkBandwidthAllocationQueue,
         *,
         allocation_order: Sequence["LinkBandwidthAllocation"] | None = None,
+        link_matrix: np.ndarray | None = None,
     ) -> int:
         """
         按 allocation_order(或 iter_by_benefit_desc) 顺序评估分配堆.
         - -1:堆为空,或首条不可连接
         - >= 0:首条可连;分值=剩余条目优先级从高到低的可连接的数目
+
+        link_matrix 非 None 时在该矩阵副本上模拟,不改变 OXC 实际状态.
         """
         if allocation_order is not None:
             allocations = list(allocation_order)
@@ -188,7 +191,8 @@ class OXC:
             allocations = list(link_bandwidth_allocations.iter_by_benefit_desc())
         if not allocations:
             return -1
-        sim_matrix = self.internal_link_matrix.copy()
+        base_matrix = self.internal_link_matrix if link_matrix is None else link_matrix
+        sim_matrix = base_matrix.copy()
         first = allocations[0]
         if not self.check_link(first.frame_id_a, first.frame_id_b, sim_matrix):
             return -1

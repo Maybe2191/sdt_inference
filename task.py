@@ -782,9 +782,11 @@ class InferenceTask:
             **time_kwargs,
             "apply_slo_t_degradation": True,
         }
-        current_nr, current_t, current_instance_time_s = self.compute_bandwidth_growth_marginal_benefit(
-            self.bandwidth_by_ordered_pool_pair,
-            **stage_time_kwargs,
+        current_nr, current_t, current_instance_time_s = (
+            self.compute_bandwidth_growth_marginal_benefit(
+                self.bandwidth_by_ordered_pool_pair,
+                **stage_time_kwargs,
+            )
         )
         updated_time_kwargs = self._time_kwargs_with_bandwidth_instance_time(
             updated_bandwidth,
@@ -792,10 +794,12 @@ class InferenceTask:
             fixed_instance_time_s=fixed_instance_time_s,
             task_instance_time_s=task_instance_time_s,
         )
-        updated_nr, updated_t, updated_instance_time_s = self.compute_bandwidth_growth_marginal_benefit(
-            updated_bandwidth,
-            **updated_time_kwargs,
-            apply_slo_t_degradation=True,
+        updated_nr, updated_t, updated_instance_time_s = (
+            self.compute_bandwidth_growth_marginal_benefit(
+                updated_bandwidth,
+                **updated_time_kwargs,
+                apply_slo_t_degradation=True,
+            )
         )
         current_marginal_benefit = current_nr / current_t
         updated_marginal_benefit = updated_nr / updated_t

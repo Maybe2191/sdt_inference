@@ -92,9 +92,7 @@ def parse_convergence_ratio(value: str | ConvergenceRatio) -> ConvergenceRatio:
         return value
     match = _CONVERGENCE_RATIO_RE.match(value)
     if match is None:
-        raise ValueError(
-            f"convergence_ratio must look like '3:1', got {value!r}"
-        )
+        raise ValueError(f"convergence_ratio must look like '3:1', got {value!r}")
     return ConvergenceRatio(int(match.group(1)), int(match.group(2)))
 
 
@@ -237,9 +235,7 @@ def build_oxc_for_plane_lane(
         )
         for lane_offset in range(ports_per_lane):
             oxc_port = frame_id * ports_per_lane + lane_offset
-            sw_port = switch_port_for_oxc(
-                plane, lane, lane_offset, layout=layout
-            )
+            sw_port = switch_port_for_oxc(plane, lane, lane_offset, layout=layout)
             attachments[oxc_port] = ConnInfo(node_id=sw_id, node_port=sw_port)
 
     oxc = OXC(

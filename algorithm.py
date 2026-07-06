@@ -12,6 +12,7 @@ import json
 import math
 import re
 from collections import deque
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -29,6 +30,7 @@ from task import (
 )
 
 BANDWIDTH_UNIT = 10
+BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
@@ -114,7 +116,9 @@ def compute_stage_data_volumes_from_model(
     """由 KV Cache 单 token 字节数 × token 数 × batch 估算 TTFT/TBT 阶段总数据量(Gb)."""
     _BITS_PER_GB = 10**9  # 1 Gb = 10^9 bit
     kv_gb = (
-        kv_cache_bytes_per_token(L, num_kv_heads, d_head, torch_dbytes) * 8 / _BITS_PER_GB
+        kv_cache_bytes_per_token(L, num_kv_heads, d_head, torch_dbytes)
+        * 8
+        / _BITS_PER_GB
     )
     ttft_data_volume = kv_gb * input_tokens * batch_size * 0.2
     tbt_data_volume = kv_gb * 2048 * batch_size * 0.2
@@ -154,7 +158,9 @@ def resolve_task_dir(task_name: str) -> Path:
     if not task_name or task_name.strip() != task_name:
         raise ValueError(f"invalid task_name {task_name!r}")
     if "/" in task_name or "\\" in task_name or ".." in task_name:
-        raise ValueError(f"task_name must be a single directory name, got {task_name!r}")
+        raise ValueError(
+            f"task_name must be a single directory name, got {task_name!r}"
+        )
     return Path.cwd() / task_name
 
 
@@ -216,7 +222,9 @@ class AlgorithmRunOutput:
 
     def _flush_to_file(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text("\n".join(self._lines) + ("\n" if self._lines else ""), encoding="utf-8")
+        self.path.write_text(
+            "\n".join(self._lines) + ("\n" if self._lines else ""), encoding="utf-8"
+        )
 
     def write_line(self, text: str = "") -> None:
         if not self._open:
@@ -229,7 +237,9 @@ def load_task_config(path: Path) -> dict:
         return json.load(f)
 
 
-def _parse_pool_placements(task_cfg: Mapping[str, object]) -> dict[str, tuple[int, ...]]:
+def _parse_pool_placements(
+    task_cfg: Mapping[str, object],
+) -> dict[str, tuple[int, ...]]:
     placements = task_cfg["placements"]
     if not isinstance(placements, list):
         raise ValueError("task entry: 'placements' must be an array")
@@ -355,7 +365,9 @@ def _normalize_frame_pair(frame_id_a: int, frame_id_b: int) -> tuple[int, int]:
     if frame_id_a == frame_id_b:
         raise ValueError("frame_id_a and frame_id_b must differ")
     return (
-        (frame_id_a, frame_id_b) if frame_id_a < frame_id_b else (frame_id_b, frame_id_a)
+        (frame_id_a, frame_id_b)
+        if frame_id_a < frame_id_b
+        else (frame_id_b, frame_id_a)
     )
 
 
@@ -409,6 +421,19 @@ def uniform_max_links_per_frame_pair(
     return switch_oxc_ports // (num_frames - 1)
 
 
+def _validate_inter_frame_mode(mode: str) -> None:
+    if mode not in ("oxc", "uniform"):
+        raise ValueError(f"mode must be 'oxc' or 'uniform', got {mode!r}")
+
+
+def _normalize_link_cluster(
+    cluster: Collection[tuple[int, int]],
+) -> frozenset[tuple[int, int]]:
+    if not cluster:
+        raise ValueError("link cluster must be non-empty")
+    return frozenset(_normalize_frame_pair(fa, fb) for fa, fb in cluster)
+
+
 def _normalize_tasks(
     tasks: Mapping[str, InferenceTask] | Sequence[InferenceTask] | None = None,
 ) -> dict[str, InferenceTask]:
@@ -426,7 +451,8 @@ def _normalize_tasks(
     for name, task in out.items():
         if name != task.name:
             raise ValueError(
-                f"tasks key {name!r} does not match " f"InferenceTask.name {task.name!r}"
+                f"tasks key {name!r} does not match "
+                f"InferenceTask.name {task.name!r}"
             )
     return out
 
@@ -520,6 +546,13 @@ class TaskStateSnapshot:
 
 
 @dataclass(frozen=True)
+class OxcStateSnapshot:
+    """各 OXC internal_link_matrix 的快照(估算回滚用)."""
+
+    link_matrices: dict[int, object]
+
+
+@dataclass(frozen=True)
 class TaskTpsDetail:
     """单任务有效 TPS 计算明细."""
 
@@ -561,11 +594,17 @@ class Topology:
     task_instance_time_s: dict[str, float] = field(default_factory=dict)
     switch_ports_to_cards: int = SWITCH_CARD_PORT_END
     switch_oxc_ports: int = SWITCH_CARD_PORT_END
-    run_output: AlgorithmRunOutput | None = field(default=None, repr=False, compare=False)
+    run_output: AlgorithmRunOutput | None = field(
+        default=None, repr=False, compare=False
+    )
     link_bandwidth_allocations: LinkBandwidthAllocationQueue = field(
         default_factory=lambda: LinkBandwidthAllocationQueue(10),
         repr=False,
     )
+    _frame_pair_max_links_cache: dict[
+        tuple[str, int | None, int | None],
+        dict[tuple[int, int], int],
+    ] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for fid, fr in self.frames.items():
@@ -575,7 +614,9 @@ class Topology:
                 )
         for oid, oxc in self.oxcs.items():
             if oid != oxc.oxc_id:
-                raise ValueError(f"oxcs key {oid} does not match OXC.oxc_id {oxc.oxc_id}")
+                raise ValueError(
+                    f"oxcs key {oid} does not match OXC.oxc_id {oxc.oxc_id}"
+                )
         for name, task in self.tasks.items():
             if name != task.name:
                 raise ValueError(
@@ -660,9 +701,7 @@ class Topology:
         sync_time: bool = True,
     ) -> None:
         """写 task 带宽;sync_time 为 True 时同步更新 Topology.task_instance_time_s."""
-        task.apply_directed_stage_bandwidth(
-            directed_from, directed_to, pool_od, delta
-        )
+        task.apply_directed_stage_bandwidth(directed_from, directed_to, pool_od, delta)
         if sync_time:
             self._update_task_instance_time(task.name)
 
@@ -706,6 +745,19 @@ class Topology:
             }
         self.task_instance_time_s = dict(snapshot.instance_times)
 
+    def _snapshot_oxc_state(self) -> OxcStateSnapshot:
+        return OxcStateSnapshot(
+            link_matrices={
+                oxc.oxc_id: oxc.internal_link_matrix.copy() for oxc in self.iter_oxcs()
+            }
+        )
+
+    def _restore_oxc_state(self, snapshot: OxcStateSnapshot) -> None:
+        for oxc in self.iter_oxcs():
+            matrix = snapshot.link_matrices.get(oxc.oxc_id)
+            if matrix is not None:
+                oxc.internal_link_matrix = matrix.copy()
+
     def _unit_bandwidth_for_frame(self, frame_id: int) -> float:
         return self.frames[frame_id].switches[0].bandwidth / BANDWIDTH_UNIT
 
@@ -722,10 +774,7 @@ class Topology:
         for task in self.iter_tasks():
             for inner in task.data_volume_by_ordered_pool_pair.values():
                 for (directed_from, directed_to), dv in inner.items():
-                    if (
-                        directed_from != directed_to
-                        and float(dv) > 0.0
-                    ):
+                    if directed_from != directed_to and float(dv) > 0.0:
                         edges.add((directed_from, directed_to))
         return edges
 
@@ -753,12 +802,8 @@ class Topology:
 
         use_bandwidth=False 时按 data_volume 统计;True 时按已分配 bandwidth.
         """
-        stage_to_links: dict[
-            tuple[str, tuple[str, str]], set[tuple[int, int]]
-        ] = {}
-        link_to_stages: dict[
-            tuple[int, int], set[tuple[str, tuple[str, str]]]
-        ] = {}
+        stage_to_links: dict[tuple[str, tuple[str, str]], set[tuple[int, int]]] = {}
+        link_to_stages: dict[tuple[int, int], set[tuple[str, tuple[str, str]]]] = {}
         for task in self.iter_tasks():
             source = (
                 task.bandwidth_by_ordered_pool_pair
@@ -778,12 +823,8 @@ class Topology:
     @staticmethod
     def _find_link_cluster_from_indices(
         seed: tuple[int, int],
-        stage_to_links: Mapping[
-            tuple[str, tuple[str, str]], set[tuple[int, int]]
-        ],
-        link_to_stages: Mapping[
-            tuple[int, int], set[tuple[str, tuple[str, str]]]
-        ],
+        stage_to_links: Mapping[tuple[str, tuple[str, str]], set[tuple[int, int]]],
+        link_to_stages: Mapping[tuple[int, int], set[tuple[str, tuple[str, str]]]],
     ) -> frozenset[tuple[int, int]]:
         if seed not in link_to_stages:
             return frozenset({seed})
@@ -839,6 +880,390 @@ class Topology:
             unvisited -= cluster
         return tuple(clusters)
 
+    def _build_frame_pair_max_links(
+        self,
+        mode: str,
+        *,
+        max_links_per_pair: int | None = None,
+        switch_oxc_ports: int | None = None,
+    ) -> dict[tuple[int, int], int]:
+        """
+        预计算各框对物理连接数上限(无向框对 -> max_links).
+
+        uniform: 各框对共用 switch_oxc_ports // (num_frames - 1);
+        oxc: 各框对共用 switch_oxc_ports(当前平面/框拓扑下每台 OXC 对任意框对
+        可贡献 ports_per_lane 条,跨 OXC 求和即交换机 OXC 侧口总数).
+        """
+        _validate_inter_frame_mode(mode)
+        frame_ids = sorted(self.frames)
+        oxc_ports = (
+            self.switch_oxc_ports if switch_oxc_ports is None else switch_oxc_ports
+        )
+        if mode == "uniform":
+            if max_links_per_pair is not None:
+                cap = max_links_per_pair
+            else:
+                cap = uniform_max_links_per_frame_pair(
+                    len(self.frames), switch_oxc_ports=oxc_ports
+                )
+            return {
+                (fa, fb): cap
+                for i, fa in enumerate(frame_ids)
+                for fb in frame_ids[i + 1 :]
+            }
+
+        cap = oxc_ports
+        return {
+            (fa, fb): cap for i, fa in enumerate(frame_ids) for fb in frame_ids[i + 1 :]
+        }
+
+    def frame_pair_max_links_by_mode(
+        self,
+        mode: str,
+        *,
+        max_links_per_pair: int | None = None,
+        switch_oxc_ports: int | None = None,
+    ) -> dict[tuple[int, int], int]:
+        """返回预计算的框对连接数上限表;同参数重复调用命中缓存."""
+        cache_key = (mode, max_links_per_pair, switch_oxc_ports)
+        cached = self._frame_pair_max_links_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        built = self._build_frame_pair_max_links(
+            mode,
+            max_links_per_pair=max_links_per_pair,
+            switch_oxc_ports=switch_oxc_ports,
+        )
+        self._frame_pair_max_links_cache[cache_key] = built
+        return built
+
+    def _init_frame_pair_link_counts(self) -> dict[tuple[int, int], int]:
+        """初始化框对连接计数矩阵,各框对已建连接数为 0."""
+        frame_ids = sorted(self.frames)
+        return {
+            (fa, fb): 0 for i, fa in enumerate(frame_ids) for fb in frame_ids[i + 1 :]
+        }
+
+    def _init_frame_pair_link_limits(
+        self,
+        mode: str,
+        *,
+        max_links_per_pair: int | None = None,
+        switch_oxc_ports: int | None = None,
+    ) -> dict[tuple[int, int], int]:
+        """初始化框对物理连接数上限矩阵."""
+        return self.frame_pair_max_links_by_mode(
+            mode,
+            max_links_per_pair=max_links_per_pair,
+            switch_oxc_ports=switch_oxc_ports,
+        )
+
+    def _max_links_per_frame_pair_for_mode(
+        self,
+        frame_id_a: int,
+        frame_id_b: int,
+        mode: str,
+        *,
+        max_links_per_pair: int | None = None,
+        switch_oxc_ports: int | None = None,
+    ) -> int:
+        """按建链模式返回框对物理连接数上限."""
+        pair = _normalize_frame_pair(frame_id_a, frame_id_b)
+        max_links_by_pair = self.frame_pair_max_links_by_mode(
+            mode,
+            max_links_per_pair=max_links_per_pair,
+            switch_oxc_ports=switch_oxc_ports,
+        )
+        return max_links_by_pair.get(pair, 0)
+
+    @staticmethod
+    def _count_frame_occurrences_in_link_cluster(
+        cluster: frozenset[tuple[int, int]],
+    ) -> dict[int, int]:
+        """统计批次内各 frame_id 在全部连接中出现的次数."""
+        counts: dict[int, int] = {}
+        for fa, fb in cluster:
+            a, b = _normalize_frame_pair(fa, fb)
+            counts[a] = counts.get(a, 0) + 1
+            counts[b] = counts.get(b, 0) + 1
+        return counts
+
+    def _sort_link_cluster_by_frame_port_count(
+        self, cluster: frozenset[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """
+        按框对两侧 frame_id 在批次内出现次数之和降序排列连接.
+
+        例:批次含 (0,2),(1,2) 时 frame 2 出现 2 次;连接 (2,3) 的排序键为
+        count(2)+count(3).
+        """
+        frame_counts = self._count_frame_occurrences_in_link_cluster(cluster)
+
+        def sort_key(pair: tuple[int, int]) -> tuple[int, tuple[int, int]]:
+            fa, fb = _normalize_frame_pair(*pair)
+            return (
+                -(frame_counts.get(fa, 0) + frame_counts.get(fb, 0)),
+                (fa, fb),
+            )
+
+        return sorted(
+            (_normalize_frame_pair(fa, fb) for fa, fb in cluster), key=sort_key
+        )
+
+    def _link_cluster_allocation_for_pair(
+        self, frame_id_a: int, frame_id_b: int
+    ) -> LinkBandwidthAllocation:
+        unit_bw = self._unit_bandwidth_for_frame(frame_id_a)
+        return LinkBandwidthAllocation(
+            frame_id_a=frame_id_a,
+            frame_id_b=frame_id_b,
+            unit_bandwidth=unit_bw,
+            assignments=(),
+            total_marginal_benefit=0.0,
+        )
+
+    def _pick_best_oxc_for_cluster_link(
+        self,
+        frame_id_a: int,
+        frame_id_b: int,
+        sim_matrices: Mapping[int, object],
+        pending_pairs: Sequence[tuple[int, int]],
+    ) -> OXC | None:
+        """
+        在可连 OXC 中选取最优者;多个候选时用 score_link_bandwidth_allocations 评分.
+        """
+        candidates: list[OXC] = []
+        for oxc in self.iter_oxcs():
+            sim_matrix = sim_matrices[oxc.oxc_id]
+            if oxc.check_link(frame_id_a, frame_id_b, sim_matrix):
+                candidates.append(oxc)
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+
+        current = self._link_cluster_allocation_for_pair(frame_id_a, frame_id_b)
+        allocation_order = [current] + [
+            self._link_cluster_allocation_for_pair(fa, fb)
+            for fa, fb in pending_pairs
+            if _normalize_frame_pair(fa, fb)
+            != _normalize_frame_pair(frame_id_a, frame_id_b)
+        ]
+        score_queue = LinkBandwidthAllocationQueue(1)
+        score_queue.push(current)
+
+        best_oxc: OXC | None = None
+        max_score = -1
+        for oxc in candidates:
+            score = oxc.score_link_bandwidth_allocations(
+                score_queue,
+                allocation_order=allocation_order,
+                link_matrix=sim_matrices[oxc.oxc_id],
+            )
+            if score > max_score:
+                max_score = score
+                best_oxc = oxc
+        return best_oxc
+
+    def _check_link_cluster_frame_pair_capacities(
+        self,
+        cluster: frozenset[tuple[int, int]],
+        *,
+        required_links_per_pair: int = 1,
+        link_counts: Mapping[tuple[int, int], int],
+        max_links_by_pair: Mapping[tuple[int, int], int],
+    ) -> bool:
+        """检查批次内各框对是否满足连接数上限约束."""
+        if required_links_per_pair <= 0:
+            raise ValueError(
+                f"required_links_per_pair must be positive, "
+                f"got {required_links_per_pair}"
+            )
+        for fa, fb in sorted(cluster):
+            pair = _normalize_frame_pair(fa, fb)
+            existing = link_counts.get(pair, 0)
+            max_links = max_links_by_pair.get(pair, 0)
+            remaining = max(0, max_links - existing)
+            if remaining < required_links_per_pair:
+                return False
+        return True
+
+    def _check_link_cluster_oxc_connectivities(
+        self,
+        cluster: frozenset[tuple[int, int]],
+        *,
+        required_links_per_pair: int = 1,
+    ) -> dict[tuple[int, int], tuple[int, ...]] | None:
+        """
+        在 OXC 上为批次内各连接模拟建链并记录所选 OXC.
+
+        按批次内 frame 出现次数降序依次尝试;多 OXC 可选时用
+        score_link_bandwidth_allocations 选 OXC.
+        成功返回框对 -> OXC id 元组;失败返回 None.
+        """
+        if required_links_per_pair <= 0:
+            raise ValueError(
+                f"required_links_per_pair must be positive, "
+                f"got {required_links_per_pair}"
+            )
+        sorted_pairs = self._sort_link_cluster_by_frame_port_count(cluster)
+        sim_matrices = {
+            oxc.oxc_id: oxc.internal_link_matrix.copy() for oxc in self.iter_oxcs()
+        }
+        oxc_assignments: dict[tuple[int, int], list[int]] = {
+            pair: [] for pair in sorted_pairs
+        }
+
+        for index, (fa, fb) in enumerate(sorted_pairs):
+            pending_pairs = sorted_pairs[index + 1 :]
+            for _ in range(required_links_per_pair):
+                selected_oxc = self._pick_best_oxc_for_cluster_link(
+                    fa, fb, sim_matrices, pending_pairs
+                )
+                if selected_oxc is None:
+                    return None
+                selected_oxc.add_link(fa, fb, sim_matrices[selected_oxc.oxc_id])
+                oxc_assignments[(fa, fb)].append(selected_oxc.oxc_id)
+        return {pair: tuple(oxc_ids) for pair, oxc_ids in oxc_assignments.items()}
+
+    def can_connect_link_cluster(
+        self,
+        cluster: Collection[tuple[int, int]],
+        *,
+        required_links_per_pair: int = 1,
+        link_counts: Mapping[tuple[int, int], int],
+        max_links_by_pair: Mapping[tuple[int, int], int],
+    ) -> tuple[bool, dict[tuple[int, int], tuple[int, ...]] | None]:
+        """
+        判断一个链路批次(连通集合)在当前拓扑状态下是否可实现连接.
+
+        返回 (是否可连, OXC 分配方案);仅当首项为 True 时次项为框对 -> OXC id 映射.
+        link_counts / max_links_by_pair 由调用方按 oxc/uniform 策略初始化并维护.
+        """
+        normalized = _normalize_link_cluster(cluster)
+        if not self._check_link_cluster_frame_pair_capacities(
+            normalized,
+            required_links_per_pair=required_links_per_pair,
+            link_counts=link_counts,
+            max_links_by_pair=max_links_by_pair,
+        ):
+            return False, None
+
+        oxc_assignments = self._check_link_cluster_oxc_connectivities(
+            normalized,
+            required_links_per_pair=required_links_per_pair,
+        )
+        if oxc_assignments is None:
+            return False, None
+        return True, oxc_assignments
+
+    @staticmethod
+    def _apply_oxc_assignments_to_link_counts(
+        link_counts: dict[tuple[int, int], int],
+        oxc_assignments: Mapping[tuple[int, int], tuple[int, ...]],
+    ) -> None:
+        """将 OXC 分配方案累加到框对连接计数矩阵."""
+        for (fa, fb), oxc_ids in oxc_assignments.items():
+            pair = _normalize_frame_pair(fa, fb)
+            link_counts[pair] = link_counts.get(pair, 0) + len(oxc_ids)
+
+    def _commit_cluster_oxc_connections(
+        self,
+        oxc_assignments: Mapping[tuple[int, int], tuple[int, ...]],
+    ) -> None:
+        """按批次 OXC 分配方案在对应 OXC 上建立物理连接."""
+        for (fa, fb), oxc_ids in sorted(oxc_assignments.items()):
+            for oxc_id in oxc_ids:
+                oxc = self.oxc_at(oxc_id)
+                if oxc is None:
+                    raise ValueError(f"unknown oxc_id {oxc_id} in cluster assignment")
+                oxc.add_link(fa, fb)
+
+    def _allocate_cluster_link_bandwidth(
+        self, cluster: frozenset[tuple[int, int]]
+    ) -> None:
+        """批次内各物理链路按贪心方案分配带宽单元."""
+        for fa, fb in sorted(cluster):
+            unit_bw = self._unit_bandwidth_for_frame(fa)
+            if unit_bw <= 0.0:
+                raise ValueError(
+                    f"unit bandwidth must be positive for frames ({fa}, {fb}), "
+                    f"got {unit_bw}"
+                )
+            self.allocate_link_bandwidth(fa, fb, unit_bw)
+
+    def _commit_cluster_connection(
+        self,
+        cluster: frozenset[tuple[int, int]],
+        oxc_assignments: Mapping[tuple[int, int], tuple[int, ...]],
+    ) -> None:
+        """提交批次的一次 OXC 建链并分摊批次内带宽单元."""
+        self._commit_cluster_oxc_connections(oxc_assignments)
+        self._allocate_cluster_link_bandwidth(cluster)
+
+    @staticmethod
+    def _bottleneck_max_t_reduction(
+        before_times: Mapping[str, float],
+        after_times: Mapping[str, float],
+    ) -> float:
+        """并列瓶颈实例中 instance_time 缩短量的最大值(秒)."""
+        if not before_times:
+            return 0.0
+        max_t = max(before_times.values())
+        bottleneck_names = frozenset(
+            name for name, t in before_times.items() if t == max_t
+        )
+        return max(
+            before_times.get(name, 0.0) - after_times.get(name, 0.0)
+            for name in bottleneck_names
+        )
+
+    @staticmethod
+    def _cluster_connect_selection_key(
+        item: tuple[
+            float,
+            frozenset[tuple[int, int]],
+            dict[tuple[int, int], tuple[int, ...]],
+            TaskStateSnapshot,
+            float,
+        ],
+    ) -> tuple[float, float, tuple[tuple[int, int], ...]]:
+        """
+        批次连接优先级:边际效益优先;全零时按瓶颈 max(t) 缩短量打破平局.
+        """
+        marginal_benefit, cluster, _, _, bottleneck_t_reduction = item
+        if abs(marginal_benefit) <= BANDWIDTH_EPS:
+            tie_break = bottleneck_t_reduction
+        else:
+            tie_break = 0.0
+        return (marginal_benefit, tie_break, tuple(sorted(cluster)))
+
+    def _simulate_cluster_bandwidth_allocation(
+        self,
+        cluster: frozenset[tuple[int, int]],
+    ) -> tuple[float, TaskStateSnapshot, float]:
+        """
+        模拟批次再分配一轮内部带宽单元.
+
+        返回 (单位链路带宽边际效益, 分配后的 task 快照, 瓶颈 max(t) 缩短量).
+        模拟结束后恢复现场;调用方选中该批次时可直接 _restore_task_state 提交带宽.
+        """
+        task_snapshot = self._snapshot_task_state()
+        before_tps = self.compute_effective_tps().effective_tps
+        directed_usage = self._init_cluster_directed_usage(cluster)
+        self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
+        after_tps = self.compute_effective_tps().effective_tps
+        task_state_after = self._snapshot_task_state()
+        bottleneck_t_reduction = self._bottleneck_max_t_reduction(
+            task_snapshot.instance_times,
+            task_state_after.instance_times,
+        )
+        self._restore_task_state(task_snapshot)
+        fa, _ = sorted(cluster)[0]
+        link_bandwidth = self.frames[fa].switches[0].bandwidth
+        marginal_benefit = (after_tps - before_tps) / (len(cluster) * link_bandwidth)
+        return marginal_benefit, task_state_after, bottleneck_t_reduction
+
     @staticmethod
     def _next_free_unit_index_for_directed_edge(
         skip_by_unit: Mapping[int, frozenset[tuple[int, int]]],
@@ -853,76 +1278,369 @@ class Topology:
                 return unit_index
         return BANDWIDTH_UNIT
 
+    def _init_cluster_directed_usage(
+        self, cluster: frozenset[tuple[int, int]]
+    ) -> dict[tuple[int, int], float]:
+        """初始化批次内有向连接的带宽计数(初值 0),供本轮分配跟踪链路容量."""
+        usage: dict[tuple[int, int], float] = {}
+        for directed_from, directed_to in self._collect_traffic_directed_frame_edges():
+            if _normalize_frame_pair(directed_from, directed_to) not in cluster:
+                continue
+            usage[(directed_from, directed_to)] = 0.0
+        return usage
+
+    def _directed_edge_bandwidth_cap(self, directed_from: int) -> float:
+        """单条有向框边的带宽上限(取源框交换机总带宽)."""
+        return self.frames[directed_from].switches[0].bandwidth
+
+    def _stage_directed_edges_in_cluster(
+        self,
+        task: InferenceTask,
+        pool_od: tuple[str, str],
+        cluster: frozenset[tuple[int, int]],
+    ) -> tuple[tuple[int, int], ...]:
+        """阶段在批次内存在正流量的有向框边."""
+        dv_inner = task.data_volume_by_ordered_pool_pair.get(pool_od, {})
+        edges = [
+            (directed_from, directed_to)
+            for (directed_from, directed_to), dv in dv_inner.items()
+            if directed_from != directed_to
+            and float(dv) > 0.0
+            and _normalize_frame_pair(directed_from, directed_to) in cluster
+        ]
+        return tuple(sorted(edges))
+
+    def _stages_using_directed_edge_in_cluster(
+        self,
+        directed_edge: tuple[int, int],
+        cluster: frozenset[tuple[int, int]],
+    ) -> set[tuple[str, tuple[str, str]]]:
+        """批次内经过该有向边的全部 (实例, 阶段)."""
+        directed_from, directed_to = directed_edge
+        physical = _normalize_frame_pair(directed_from, directed_to)
+        if physical not in cluster:
+            return set()
+        stages: set[tuple[str, tuple[str, str]]] = set()
+        for task in self.iter_tasks():
+            for pool_od in task.pool_pairs_with_traffic_on_directed_edge(
+                directed_from, directed_to
+            ):
+                stages.add((task.name, pool_od))
+        return stages
+
+    def _compute_capped_stage_unit_shares(
+        self,
+        task: InferenceTask,
+        pool_od: tuple[str, str],
+        edges: Sequence[tuple[int, int]],
+        unit_bandwidth: float,
+        directed_usage: Mapping[tuple[int, int], float],
+    ) -> dict[tuple[int, int], float] | None:
+        """
+        按 data_volume 比例将 unit_bandwidth 分摊到多条有向边,并受各边剩余容量约束.
+
+        若阶段涉及的任一有向边已达容量上限,则整阶段不再分配.
+        若某边装不下理想份额,则整体按 ideal/remaining 的最小比例缩放,
+        如理想 20:10:10 而首边仅剩 10,则结果为 10:5:5.
+        """
+        if unit_bandwidth <= 0.0:
+            return None
+        dv_inner = task.data_volume_by_ordered_pool_pair[pool_od]
+        stage_edges = [edge for edge in edges if float(dv_inner.get(edge, 0.0)) > 0.0]
+        if not stage_edges:
+            return None
+        for edge in stage_edges:
+            if (
+                directed_usage.get(edge, 0.0)
+                >= self._directed_edge_bandwidth_cap(edge[0]) - BANDWIDTH_EPS
+            ):
+                return None
+        eligible = stage_edges
+
+        total_dv = sum(float(dv_inner[edge]) for edge in eligible)
+        ideal = {
+            edge: unit_bandwidth * float(dv_inner[edge]) / total_dv for edge in eligible
+        }
+        remaining = {
+            edge: self._directed_edge_bandwidth_cap(edge[0])
+            - directed_usage.get(edge, 0.0)
+            for edge in eligible
+        }
+        scale = 1.0
+        for edge in eligible:
+            if ideal[edge] <= BANDWIDTH_EPS:
+                continue
+            scale = min(scale, remaining[edge] / ideal[edge])
+        if scale <= BANDWIDTH_EPS:
+            return None
+        shares = {edge: ideal[edge] * scale for edge in eligible}
+        for edge, share in shares.items():
+            if share <= BANDWIDTH_EPS:
+                raise ValueError(
+                    f"bandwidth share for directed edge {edge} is below "
+                    f"BANDWIDTH_EPS ({BANDWIDTH_EPS}) in stage {pool_od!r} of "
+                    f"task {task.name!r}: share={share:.6g}, ideal={ideal[edge]:.6g}, "
+                    f"scale={scale:.6g}"
+                )
+        return shares
+
+    @staticmethod
+    def _zero_effect_stage_beats(
+        task_name: str,
+        t_reduction_s: float,
+        *,
+        best_name: str,
+        best_t_reduction_s: float,
+        bottleneck_names: frozenset[str],
+    ) -> bool:
+        """effect==0 时:优先瓶颈实例,同组内实例时间缩短更多者优先."""
+        is_bottleneck = task_name in bottleneck_names
+        best_is_bottleneck = best_name in bottleneck_names
+        if is_bottleneck and not best_is_bottleneck:
+            return True
+        if not is_bottleneck and best_is_bottleneck:
+            return False
+        return t_reduction_s > best_t_reduction_s
+
+    def _compute_stage_unit_marginal_effect(
+        self,
+        task: InferenceTask,
+        pool_od: tuple[str, str],
+        shares: Mapping[tuple[int, int], float],
+        unit_bandwidth: float,
+    ) -> tuple[float, float]:
+        """
+        阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
+
+        分母仍为完整带宽单元;t_reduction_s 为本任务 instance_time 的缩短秒数.
+        """
+        updated_bandwidth = {
+            pod: dict(inner)
+            for pod, inner in task.bandwidth_by_ordered_pool_pair.items()
+        }
+        for directed_from, directed_to in shares:
+            delta = shares[(directed_from, directed_to)]
+            if delta == 0.0:
+                continue
+            updated_bandwidth = task._accumulate_directed_link_bandwidth_share(
+                directed_from,
+                directed_to,
+                {pool_od: delta},
+                base=updated_bandwidth,
+            )
+
+        time_kwargs = self._marginal_benefit_time_kwargs()
+        stage_time_kwargs = {**time_kwargs, "apply_slo_t_degradation": True}
+        current_nr, current_t, current_instance_time_s = (
+            task.compute_bandwidth_growth_marginal_benefit(
+                task.bandwidth_by_ordered_pool_pair,
+                **stage_time_kwargs,
+            )
+        )
+        updated_time_kwargs = task._time_kwargs_with_bandwidth_instance_time(
+            updated_bandwidth,
+            instance_time_mode=self.instance_time_mode,
+            fixed_instance_time_s=(
+                self._fixed_limit_instance_time_s()
+                if self.instance_time_mode is InstanceTimeMode.LIMIT
+                else None
+            ),
+            task_instance_time_s=time_kwargs.get("task_instance_time_s"),
+        )
+        updated_nr, updated_t, updated_instance_time_s = (
+            task.compute_bandwidth_growth_marginal_benefit(
+                updated_bandwidth,
+                **updated_time_kwargs,
+                apply_slo_t_degradation=True,
+            )
+        )
+        current_marginal_benefit = current_nr / current_t
+        updated_marginal_benefit = updated_nr / updated_t
+        effect = (updated_marginal_benefit - current_marginal_benefit) / unit_bandwidth
+        t_reduction_s = current_instance_time_s - updated_instance_time_s
+        return effect, t_reduction_s
+
+    def _collect_active_stages_in_cluster(
+        self, cluster: frozenset[tuple[int, int]]
+    ) -> set[tuple[str, tuple[str, str]]]:
+        active: set[tuple[str, tuple[str, str]]] = set()
+        for task in self.iter_tasks():
+            for pool_od in sorted(task.data_volume_by_ordered_pool_pair):
+                if self._stage_directed_edges_in_cluster(task, pool_od, cluster):
+                    active.add((task.name, pool_od))
+        return active
+
+    def _stage_directed_edges_with_traffic(
+        self,
+        task: InferenceTask,
+        pool_od: tuple[str, str],
+    ) -> tuple[tuple[int, int], ...]:
+        """阶段上存在正流量的全部有向框边."""
+        dv_inner = task.data_volume_by_ordered_pool_pair.get(pool_od, {})
+        return tuple(
+            sorted(
+                (directed_from, directed_to)
+                for (directed_from, directed_to), dv in dv_inner.items()
+                if directed_from != directed_to and float(dv) > 0.0
+            )
+        )
+
     def _apply_baseline_directed_traffic_allocation(
         self,
-    ) -> dict[tuple[int, int], dict[int, frozenset[tuple[int, int]]]]:
+        directed_usage: dict[tuple[int, int], float],
+    ) -> None:
         """
-        对每个有流量的有向框边,为每条相关用例的每个通信阶段各分配一个带宽单元.
-
-        返回各无向物理链路上已占用的 unit_index -> 有序框边 映射,供后续贪心跳过.
+        预处理基准:为每个实例的每个通信阶段各分配一个带宽单元,
+        并按 data_volume 比例分摊到该阶段涉及的全部有向框边上.
         """
-        physical_skips: dict[tuple[int, int], dict[int, set[tuple[int, int]]]] = {}
-
-        for directed_from, directed_to in sorted(
-            self._collect_traffic_directed_frame_edges()
-        ):
-            physical = _normalize_frame_pair(directed_from, directed_to)
-            unit_bw = self._unit_bandwidth_for_frame(physical[0])
-            if unit_bw <= 0.0:
-                raise ValueError(
-                    f"unit bandwidth must be positive for directed traffic "
-                    f"({directed_from} -> {directed_to}), got {unit_bw}"
+        for task in sorted(self.iter_tasks(), key=lambda infer_task: infer_task.name):
+            for pool_od in sorted(task.data_volume_by_ordered_pool_pair):
+                edges = self._stage_directed_edges_with_traffic(task, pool_od)
+                if not edges:
+                    continue
+                unit_bandwidth = self._unit_bandwidth_for_frame(
+                    min(directed_from for directed_from, _ in edges)
                 )
-
-            skip_sets = physical_skips.setdefault(physical, {})
-            frozen_skips = {
-                unit_index: frozenset(edges)
-                for unit_index, edges in skip_sets.items()
-            }
-
-            for task in sorted(
-                self._tasks_with_traffic_on_directed_edge(
-                    directed_from, directed_to
-                ),
-                key=lambda infer_task: infer_task.name,
-            ):
-                pool_pairs = task.pool_pairs_with_traffic_on_directed_edge(
-                    directed_from, directed_to
+                shares = self._compute_capped_stage_unit_shares(
+                    task,
+                    pool_od,
+                    edges,
+                    unit_bandwidth,
+                    directed_usage,
                 )
-                for pool_od in sorted(pool_pairs):
-                    unit_index = self._next_free_unit_index_for_directed_edge(
-                        frozen_skips, directed_from, directed_to
-                    )
-                    if unit_index >= BANDWIDTH_UNIT:
-                        raise ValueError(
-                            f"baseline bandwidth allocation exhausted on directed "
-                            f"edge ({directed_from} -> {directed_to}): "
-                            f"task {task.name!r} stage {pool_od} needs a unit but "
-                            f"physical link {physical} already uses all "
-                            f"{BANDWIDTH_UNIT} directional slots on this edge"
-                        )
-
+                if shares is None:
+                    continue
+                for directed_edge, delta in shares.items():
+                    directed_from, directed_to = directed_edge
                     self._apply_directed_stage_bandwidth(
                         task,
                         directed_from,
                         directed_to,
                         pool_od,
-                        unit_bw,
+                        delta,
                         sync_time=False,
                     )
-                    skip_sets.setdefault(unit_index, set()).add(
-                        (directed_from, directed_to)
+                    directed_usage[directed_edge] = (
+                        directed_usage.get(directed_edge, 0.0) + delta
                     )
-                    frozen_skips[unit_index] = frozenset(skip_sets[unit_index])
 
+    def _preprocess_cluster_bandwidth_units(
+        self,
+        cluster: frozenset[tuple[int, int]],
+        directed_usage: dict[tuple[int, int], float],
+    ) -> None:
+        """在单个链路批次内按边际效益贪心分配带宽单元."""
+        active_stages = self._collect_active_stages_in_cluster(cluster)
+        bottleneck_names = self._bottleneck_task_names()
+
+        while active_stages:
+            best_stage: tuple[str, tuple[str, str]] | None = None
+            best_shares: dict[tuple[int, int], float] | None = None
+            best_effect = float("-inf")
+            best_t_reduction_s = 0.0
+
+            for task_name, pool_od in sorted(active_stages):
+                task = self.task_at(task_name)
+                if task is None:
+                    continue
+                edges = self._stage_directed_edges_in_cluster(task, pool_od, cluster)
+                if not edges:
+                    continue
+                unit_bandwidth = self._unit_bandwidth_for_frame(
+                    min(directed_from for directed_from, _ in edges)
+                )
+                shares = self._compute_capped_stage_unit_shares(
+                    task,
+                    pool_od,
+                    edges,
+                    unit_bandwidth,
+                    directed_usage,
+                )
+                if shares is None:
+                    continue
+                effect, t_reduction_s = self._compute_stage_unit_marginal_effect(
+                    task, pool_od, shares, unit_bandwidth
+                )
+                if effect > best_effect:
+                    best_effect = effect
+                    best_t_reduction_s = t_reduction_s
+                    best_stage = (task_name, pool_od)
+                    best_shares = shares
+                elif effect == best_effect == 0.0 and best_stage is not None:
+                    if self._zero_effect_stage_beats(
+                        task_name,
+                        t_reduction_s,
+                        best_name=best_stage[0],
+                        best_t_reduction_s=best_t_reduction_s,
+                        bottleneck_names=bottleneck_names,
+                    ):
+                        best_t_reduction_s = t_reduction_s
+                        best_stage = (task_name, pool_od)
+                        best_shares = shares
+
+            if best_stage is None or best_shares is None:
+                break
+
+            task = self.task_at(best_stage[0])
+            if task is None:
+                break
+            pool_od = best_stage[1]
+            for directed_edge, delta in best_shares.items():
+                directed_from, directed_to = directed_edge
+                self._apply_directed_stage_bandwidth(
+                    task,
+                    directed_from,
+                    directed_to,
+                    pool_od,
+                    delta,
+                    sync_time=True,
+                )
+                directed_usage[directed_edge] = (
+                    directed_usage.get(directed_edge, 0.0) + delta
+                )
+
+            saturated_edges = [
+                directed_edge
+                for directed_edge in best_shares
+                if directed_usage[directed_edge]
+                >= self._directed_edge_bandwidth_cap(directed_edge[0]) - BANDWIDTH_EPS
+            ]
+            for directed_edge in saturated_edges:
+                active_stages -= self._stages_using_directed_edge_in_cluster(
+                    directed_edge, cluster
+                )
+
+    def preprocess_traffic_links(
+        self,
+        active_clusters: list[frozenset[tuple[int, int]]],
+        link_counts: dict[tuple[int, int], int],
+        max_links_by_pair: dict[tuple[int, int], int],
+    ) -> None:
+        """
+        预处理分两步:
+
+        1. 基准分配:每个实例的每个阶段先各分配一个带宽单元,按 data_volume
+           比例分摊到该阶段全部有向连接(受单连接容量约束时可等比缩减),并刷新
+           task_instance_time_s.
+        2. 批次贪心:对 active_clusters 中可连批次按边际效益分配带宽单元,
+           提交 OXC 连接并更新 link_counts;不可连批次从 active_clusters 剔除.
+        """
+        directed_usage: dict[tuple[int, int], float] = {}
+        self._apply_baseline_directed_traffic_allocation(directed_usage)
         self._refresh_all_task_instance_times()
-        return {
-            physical: {
-                unit_index: frozenset(edges)
-                for unit_index, edges in skip_sets.items()
-            }
-            for physical, skip_sets in physical_skips.items()
-        }
+
+        for cluster in list(active_clusters):
+            can_connect, oxc_assignments = self.can_connect_link_cluster(
+                cluster,
+                link_counts=link_counts,
+                max_links_by_pair=max_links_by_pair,
+            )
+            if not can_connect or oxc_assignments is None:
+                active_clusters.remove(cluster)
+                continue
+            self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
+            self._commit_cluster_oxc_connections(oxc_assignments)
+            self._apply_oxc_assignments_to_link_counts(link_counts, oxc_assignments)
 
     def _compute_link_theoretical_effective_tps(
         self, frame_id_a: int, frame_id_b: int
@@ -960,64 +1678,6 @@ class Topology:
         if max_t <= 0.0 or not math.isfinite(max_t):
             return 0.0
         return sum_nr / max_t
-
-    def preprocess_traffic_links(self) -> None:
-        """
-        预处理:先对有流量的每个有向框边、每条相关用例的每个通信阶段各分配
-        一个带宽单元;再对涉及链路的剩余带宽单元按边际效益贪心建链.
-        """
-        skip_by_physical = self._apply_baseline_directed_traffic_allocation()
-        traffic_pairs = sorted(self._collect_traffic_frame_pairs())
-        links: list[tuple[int, int, float, dict[int, frozenset[tuple[int, int]]]]] = []
-
-        for fa, fb in traffic_pairs:
-            unit_bw = self._unit_bandwidth_for_frame(fa)
-            if unit_bw <= 0.0:
-                raise ValueError(
-                    f"unit bandwidth must be positive for traffic link "
-                    f"({fa}, {fb}), got {unit_bw}"
-                )
-            links.append((fa, fb, unit_bw, skip_by_physical.get((fa, fb), {})))
-
-        pending = list(links)
-        while pending:
-            self.link_bandwidth_allocations.clear()
-            for fa, fb, unit_bw, skip_by_unit in pending:
-                if not self._frame_pair_connectable(fa, fb):
-                    continue
-                state_snapshot = self._snapshot_task_state()
-                try:
-                    link_allocation = self.allocate_link_bandwidth(
-                        fa,
-                        fb,
-                        unit_bw,
-                        skip_directions_by_unit=skip_by_unit or None,
-                    )
-                finally:
-                    self._restore_task_state(state_snapshot)
-                self.link_bandwidth_allocations.push(link_allocation)
-
-            if len(self.link_bandwidth_allocations) == 0:
-                raise ValueError(
-                    "no connectable OXC port pairs for pending traffic links: "
-                    f"{[(fa, fb) for fa, fb, _, _ in pending]}"
-                )
-
-            top_allocation = self._establish_top_allocation_link()
-            if top_allocation is None:
-                raise ValueError(
-                    "no OXC can establish a link among pending traffic links: "
-                    f"{[(fa, fb) for fa, fb, _, _ in pending]}"
-                )
-
-            connected = _normalize_frame_pair(
-                top_allocation.frame_id_a, top_allocation.frame_id_b
-            )
-            pending = [
-                item
-                for item in pending
-                if _normalize_frame_pair(item[0], item[1]) != connected
-            ]
 
     def _assign_bandwidth_unit_index(
         self,
@@ -1201,7 +1861,9 @@ class Topology:
         skip_by_unit = skip_directions_by_unit or {}
         assignments: list[BandwidthUnitAssignment] = []
         time_kwargs = self._marginal_benefit_time_kwargs()
-        before_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
+        before_tps = self._compute_link_theoretical_effective_tps(
+            frame_id_a, frame_id_b
+        )
 
         for unit_index in range(BANDWIDTH_UNIT):
             skip_directions = skip_by_unit.get(unit_index, frozenset())
@@ -1355,8 +2017,6 @@ class Topology:
         if picked is None:
             return None
         selected_oxc, top_allocation = picked
-        if selected_oxc.oxc_id == 199 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 2:
-            print('debug')
         self._commit_link_allocation(selected_oxc, top_allocation)
         for task in self.iter_tasks():
             instance_time_s = self.task_instance_time_s.get(task.name)
@@ -1372,37 +2032,79 @@ class Topology:
             )
         return top_allocation
 
-    def oxc(self) -> None:
-        self.preprocess_traffic_links()
-        while True:
-            # 获取所有可连框对
-            connectable_frames: set[tuple[int, int]] = set()
-            for cur_oxc in self.iter_oxcs():
-                connectable_frames.update(cur_oxc.available_port_pairs())
-            if not connectable_frames:
-                break
-            # 遍历所有可连接的物理框对,计算连接收益,并记录前K条最高收益的连接
-            self.link_bandwidth_allocations.clear()
-            for fa, fb in connectable_frames:
-                unit_bw = self._unit_bandwidth_for_frame(fa)
-                if unit_bw <= 0.0:
-                    raise ValueError(
-                        f"unit bandwidth must be positive for frames "
-                        f"({fa}, {fb}), got {unit_bw} "
-                        f"(frame {fa} switch bandwidth="
-                        f"{self.frames[fa].switches[0].bandwidth}, "
-                        f"BANDWIDTH_UNIT={BANDWIDTH_UNIT})"
-                    )
-                state_snapshot = self._snapshot_task_state()
-                try:
-                    link_allocation = self.allocate_link_bandwidth(fa, fb, unit_bw)
-                finally:
-                    self._restore_task_state(state_snapshot)
-                if not link_allocation.assignments:
+    def _run_cluster_connection_greedy_loop(
+        self,
+        active_clusters: list[frozenset[tuple[int, int]]],
+        link_counts: dict[tuple[int, int], int],
+        max_links_by_pair: dict[tuple[int, int], int],
+    ) -> None:
+        """按批次边际效益贪心迭代建链并提交带宽."""
+        while active_clusters:
+            connectable: list[
+                tuple[
+                    float,
+                    frozenset[tuple[int, int]],
+                    dict[tuple[int, int], tuple[int, ...]],
+                    TaskStateSnapshot,
+                    float,
+                ]
+            ] = []
+            still_active: list[frozenset[tuple[int, int]]] = []
+
+            for cluster in active_clusters:
+                can_connect, oxc_assignments = self.can_connect_link_cluster(
+                    cluster,
+                    link_counts=link_counts,
+                    max_links_by_pair=max_links_by_pair,
+                )
+                if not can_connect or oxc_assignments is None:
                     continue
-                self.link_bandwidth_allocations.push(link_allocation)
-            if self._establish_top_allocation_link() is None:
+                still_active.append(cluster)
+                marginal_benefit, task_state_after, bottleneck_t_reduction = (
+                    self._simulate_cluster_bandwidth_allocation(cluster)
+                )
+                connectable.append(
+                    (
+                        marginal_benefit,
+                        cluster,
+                        oxc_assignments,
+                        task_state_after,
+                        bottleneck_t_reduction,
+                    )
+                )
+
+            if not connectable:
                 break
+
+            best_benefit, _, best_assignments, best_task_state, _ = max(
+                connectable,
+                key=self._cluster_connect_selection_key,
+            )
+            if not math.isfinite(best_benefit):
+                break
+
+            self._restore_task_state(best_task_state)
+            self._commit_cluster_oxc_connections(best_assignments)
+            self._apply_oxc_assignments_to_link_counts(link_counts, best_assignments)
+
+            active_clusters = still_active
+            if not active_clusters:
+                break
+
+    def oxc(self) -> None:
+        active_clusters: list[frozenset[tuple[int, int]]] = list(
+            self.partition_link_clusters()
+        )
+        link_counts = self._init_frame_pair_link_counts()
+        max_links_by_pair = self._init_frame_pair_link_limits("oxc")
+        self.preprocess_traffic_links(
+            active_clusters,
+            link_counts,
+            max_links_by_pair,
+        )
+        self._run_cluster_connection_greedy_loop(
+            active_clusters, link_counts, max_links_by_pair
+        )
 
     def count_inter_frame_internal_links(self, frame_id_a: int, frame_id_b: int) -> int:
         """统计拓扑内两框之间已有的 OXC 内部物理连接条数."""
@@ -1429,34 +2131,6 @@ class Topology:
                 counts[pair] = counts.get(pair, 0) + 1
         return counts
 
-    def _init_frame_pair_remaining_capacity(self, cap: int) -> dict[tuple[int, int], int]:
-        """初始化各框对仍可新建的物理连接条数."""
-        link_counts = self._count_inter_frame_links_by_pair()
-        remaining: dict[tuple[int, int], int] = {}
-        for pair, count in link_counts.items():
-            remaining[pair] = max(0, cap - count)
-        for oxc in self.iter_oxcs():
-            for fa, fb in oxc.available_port_pairs():
-                remaining.setdefault((fa, fb), cap - link_counts.get((fa, fb), 0))
-        return remaining
-
-    def _consume_frame_pair_link_slot(
-        self,
-        remaining: dict[tuple[int, int], int],
-        frame_id_a: int,
-        frame_id_b: int,
-    ) -> None:
-        """框对新建一条物理连接后,剩余可连条数减 1."""
-        pair = _normalize_frame_pair(frame_id_a, frame_id_b)
-        remaining[pair] = remaining.get(pair, 0) - 1
-
-    def _oxc_connectable_frame_pairs(self) -> set[tuple[int, int]]:
-        connectable: set[tuple[int, int]] = set()
-        for cur_oxc in self.iter_oxcs():
-            connectable.update(cur_oxc.available_port_pairs())
-        return connectable
-
-
     def uniform(
         self,
         *,
@@ -1464,65 +2138,40 @@ class Topology:
         switch_oxc_ports: int | None = None,
     ) -> None:
         """
-        均匀框间建链(贪心模板):流程与 oxc 相同,但每框对连接数有上限.
-
-        每轮:
-        1. 取 remaining 中仍可新建的框对(剩余条数 > 0);
-        2. 对各框对估算带宽分配收益,保留 Top-K;
-        3. 选收益最高的 OXC 建一条内部连接并提交带宽.
+        均匀框间建链:流程与 oxc 相同,框对连接数上限按 uniform 策略计算.
 
         max_links_per_pair 默认按 uniform_max_links_per_frame_pair(框数) 计算.
         """
-        num_frames = len(self.frames)
         oxc_ports = (
-            self.switch_oxc_ports
-            if switch_oxc_ports is None
-            else switch_oxc_ports
+            self.switch_oxc_ports if switch_oxc_ports is None else switch_oxc_ports
         )
         cap = (
             max_links_per_pair
             if max_links_per_pair is not None
             else uniform_max_links_per_frame_pair(
-                num_frames, switch_oxc_ports=oxc_ports
+                len(self.frames), switch_oxc_ports=oxc_ports
             )
         )
         if cap <= 0:
             return
 
-        self.preprocess_traffic_links()
-        remaining = self._init_frame_pair_remaining_capacity(cap)
-        while True:
-            capacity_frames = {pair for pair, rem in remaining.items() if rem > 0}
-            connectable_frames = capacity_frames & self._oxc_connectable_frame_pairs()
-            if not connectable_frames:
-                break
-            self.link_bandwidth_allocations.clear()
-            for fa, fb in connectable_frames:
-                unit_bw = self._unit_bandwidth_for_frame(fa)
-                if unit_bw <= 0.0:
-                    raise ValueError(
-                        f"unit bandwidth must be positive for frames "
-                        f"({fa}, {fb}), got {unit_bw} "
-                        f"(frame {fa} switch bandwidth="
-                        f"{self.frames[fa].switches[0].bandwidth}, "
-                        f"BANDWIDTH_UNIT={BANDWIDTH_UNIT})"
-                    )
-                state_snapshot = self._snapshot_task_state()
-                try:
-                    link_allocation = self.allocate_link_bandwidth(fa, fb, unit_bw)
-                finally:
-                    self._restore_task_state(state_snapshot)
-                if not link_allocation.assignments:
-                    continue
-                self.link_bandwidth_allocations.push(link_allocation)
-            top_allocation = self._establish_top_allocation_link()
-            if top_allocation is None:
-                break
-            self._consume_frame_pair_link_slot(
-                remaining,
-                top_allocation.frame_id_a,
-                top_allocation.frame_id_b,
-            )
+        active_clusters: list[frozenset[tuple[int, int]]] = list(
+            self.partition_link_clusters()
+        )
+        link_counts = self._init_frame_pair_link_counts()
+        max_links_by_pair = self._init_frame_pair_link_limits(
+            "uniform",
+            max_links_per_pair=max_links_per_pair,
+            switch_oxc_ports=switch_oxc_ports,
+        )
+        self.preprocess_traffic_links(
+            active_clusters,
+            link_counts,
+            max_links_by_pair,
+        )
+        self._run_cluster_connection_greedy_loop(
+            active_clusters, link_counts, max_links_by_pair
+        )
 
     def compute_effective_tps(self) -> EffectiveTpsResult:
         """
@@ -1765,6 +2414,7 @@ def print_topology_connections(topo: Topology, *, file: object | None = None) ->
             )
         writeln()
 
+
 def format_task_bandwidth_allocation_lines(task: InferenceTask) -> list[str]:
     """单任务最终带宽:按 TTFT/TBT 阶段、有序池对、框→框边输出."""
     lines: list[str] = [f"  task {task.name!r}:"]
@@ -1789,6 +2439,7 @@ def format_task_bandwidth_allocation_lines(task: InferenceTask) -> list[str]:
             lines.extend(phase_lines)
     return lines
 
+
 def print_inference_task_summary(
     task: InferenceTask, task_cfg: Mapping[str, object]
 ) -> None:
@@ -1808,7 +2459,8 @@ def print_inference_task_summary(
 
     print(f"=== task {task.name!r} ===")
     print(
-        f"  limits: ttft_limit_s={task.ttft_limit_s}, " f"tbt_limit_s={task.tbt_limit_s}"
+        f"  limits: ttft_limit_s={task.ttft_limit_s}, "
+        f"tbt_limit_s={task.tbt_limit_s}"
     )
     print(
         f"  tokens: input={task.input_tokens}, output={task.output_tokens}, "
@@ -1854,12 +2506,14 @@ def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
     config = load_task_config(config_path)
 
     with AlgorithmRunOutput(output_path) as run_output:
-        topo, topology_path, num_frames, cards_per_frame = build_topology_from_task_config(
-            config,
-            output_dir=task_dir,
+        topo, topology_path, num_frames, cards_per_frame = (
+            build_topology_from_task_config(
+                config,
+                output_dir=task_dir,
+            )
         )
         topo.run_output = run_output  # 这是浅拷贝，两个变量指向同一个 AlgorithmRunOutput 对象，也就是说它们最终写入同一个文件
-   
+
         run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
 
         for entry in iter_task_entries(config):
@@ -1883,7 +2537,9 @@ def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
         run_output.write_line(f"OXC 内部物理连接总数: {n_links}")
         links_by_pair = topo._count_inter_frame_links_by_pair()
         frame_ids = sorted(topo.frames)
-        for line in format_frame_link_count_matrix(frame_ids, links_by_pair).splitlines():
+        for line in format_frame_link_count_matrix(
+            frame_ids, links_by_pair
+        ).splitlines():
             run_output.write_line(line)
 
         tps_result = topo.compute_effective_tps()
@@ -1898,7 +2554,9 @@ def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
                 f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
                 f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
             )
-        run_output.write_line("=== final bandwidth allocation by task / stage / pool pair ===")
+        run_output.write_line(
+            "=== final bandwidth allocation by task / stage / pool pair ==="
+        )
         for task in topo.iter_tasks():
             for line in format_task_bandwidth_allocation_lines(task):
                 run_output.write_line(line)
