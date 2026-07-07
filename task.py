@@ -114,6 +114,8 @@ def logit_scale_y(a: float = DEFAULT_LOGIT_A) -> float:
 
 def _sigmoid(x: float) -> float:
     """$\\dfrac{1}{1 + e^{-x}}$"""
+    if x < -709:
+        x = -709
     return 1.0 / (1.0 + math.exp(-x))
 
 
@@ -377,8 +379,6 @@ class InferenceTask:
             weights: dict[tuple[int, int], float] = {}
             for fa, na in cs.items():
                 for fb, nb in cd.items():
-                    if fa == fb:
-                        continue
                     w = float(na * nb)
                     if w > 0.0:
                         weights[(fa, fb)] = w
@@ -391,8 +391,10 @@ class InferenceTask:
                     tbt_data_volume=self.tbt_data_volume,
                     ep_data_volume=self.ep_data_volume,
                 )
-                for fp, w in weights.items():
-                    inner_d[fp] = alloc * (w / total_w)
+                for (fa, fb), w in weights.items():
+                    if fa == fb:
+                        continue
+                    inner_d[(fa, fb)] = alloc * (w / total_w)
             dv[pool_od] = inner_d
         self.data_volume_by_ordered_pool_pair = dv
 

@@ -141,7 +141,7 @@ def compute_ep_data_volume_gb(
     if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
         return 0.0
     _BITS_PER_GB = 10**9
-    total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 0.2
+    total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 0.2 * 2
     return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -1202,21 +1202,32 @@ class Topology:
         self._allocate_cluster_link_bandwidth(cluster)
 
     @staticmethod
-    def _bottleneck_max_t_reduction(
+    def _cluster_t_reduction_metrics(
         before_times: Mapping[str, float],
         after_times: Mapping[str, float],
-    ) -> float:
-        """并列瓶颈实例中 instance_time 缩短量的最大值(秒)."""
+    ) -> tuple[float, int]:
+        """
+        返回 (全局最大 instance_time 缩短量, 是否影响瓶颈实例).
+
+        是否影响瓶颈:任一瓶颈实例 t 缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
+        """
         if not before_times:
-            return 0.0
+            return 0.0, 0
         max_t = max(before_times.values())
         bottleneck_names = frozenset(
             name for name, t in before_times.items() if t == max_t
         )
-        return max(
-            before_times.get(name, 0.0) - after_times.get(name, 0.0)
-            for name in bottleneck_names
+        max_reduction = 0.0
+        bottleneck_reduction = 0.0
+        for name, before_t in before_times.items():
+            reduction = before_t - after_times.get(name, 0.0)
+            max_reduction = max(max_reduction, reduction)
+            if name in bottleneck_names:
+                bottleneck_reduction = max(bottleneck_reduction, reduction)
+        affects_bottleneck = (
+            1 if bottleneck_reduction > BANDWIDTH_EPS else 0
         )
+        return max_reduction, affects_bottleneck
 
     @staticmethod
     def _cluster_connect_selection_key(
@@ -1226,35 +1237,37 @@ class Topology:
             dict[tuple[int, int], tuple[int, ...]],
             TaskStateSnapshot,
             float,
+            int,
         ],
-    ) -> tuple[float, float, tuple[tuple[int, int], ...]]:
+    ) -> tuple[float, float, int, tuple[tuple[int, int], ...]]:
         """
-        批次连接优先级:边际效益优先;全零时按瓶颈 max(t) 缩短量打破平局.
+        批次连接优先级:边际效益优先;相等时按 max(t) 缩短量;再相等时优先影响瓶颈实例.
         """
-        marginal_benefit, cluster, _, _, bottleneck_t_reduction = item
-        if abs(marginal_benefit) <= BANDWIDTH_EPS:
-            tie_break = bottleneck_t_reduction
-        else:
-            tie_break = 0.0
-        return (marginal_benefit, tie_break, tuple(sorted(cluster)))
+        marginal_benefit, cluster, _, _, max_t_reduction, affects_bottleneck = item
+        return (
+            marginal_benefit,
+            max_t_reduction,
+            affects_bottleneck,
+            tuple(sorted(cluster)),
+        )
 
     def _simulate_cluster_bandwidth_allocation(
         self,
         cluster: frozenset[tuple[int, int]],
-    ) -> tuple[float, TaskStateSnapshot, float]:
+    ) -> tuple[float, TaskStateSnapshot, float, int]:
         """
         模拟批次再分配一轮内部带宽单元.
 
-        返回 (单位链路带宽边际效益, 分配后的 task 快照, 瓶颈 max(t) 缩短量).
-        模拟结束后恢复现场;调用方选中该批次时可直接 _restore_task_state 提交带宽.
+        返回 (单位链路带宽边际效益, 分配后的 task 快照,
+        全局 max(t) 缩短量, 是否影响瓶颈实例).
         """
         task_snapshot = self._snapshot_task_state()
-        before_tps = self.compute_effective_tps().effective_tps
+        before_tps = self._compute_link_theoretical_effective_tps(1,2)
         directed_usage = self._init_cluster_directed_usage(cluster)
         self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
-        after_tps = self.compute_effective_tps().effective_tps
+        after_tps = self._compute_link_theoretical_effective_tps(1,2)
         task_state_after = self._snapshot_task_state()
-        bottleneck_t_reduction = self._bottleneck_max_t_reduction(
+        max_t_reduction, affects_bottleneck = self._cluster_t_reduction_metrics(
             task_snapshot.instance_times,
             task_state_after.instance_times,
         )
@@ -1262,7 +1275,12 @@ class Topology:
         fa, _ = sorted(cluster)[0]
         link_bandwidth = self.frames[fa].switches[0].bandwidth
         marginal_benefit = (after_tps - before_tps) / (len(cluster) * link_bandwidth)
-        return marginal_benefit, task_state_after, bottleneck_t_reduction
+        return (
+            marginal_benefit,
+            task_state_after,
+            max_t_reduction,
+            affects_bottleneck,
+        )
 
     @staticmethod
     def _next_free_unit_index_for_directed_edge(
@@ -1757,8 +1775,6 @@ class Topology:
                             best_t_reduction_s = t_reduction_s
                             best_task = infer_task
                             best_pool_pair = pool_od
-            if best_task is not None and best_effect == 0.0:
-                best_effect = best_t_reduction_s
             return best_task, best_pool_pair, best_effect
 
         assignments: list[BandwidthUnitAssignment] = []
@@ -2047,6 +2063,7 @@ class Topology:
                     dict[tuple[int, int], tuple[int, ...]],
                     TaskStateSnapshot,
                     float,
+                    int,
                 ]
             ] = []
             still_active: list[frozenset[tuple[int, int]]] = []
@@ -2060,23 +2077,27 @@ class Topology:
                 if not can_connect or oxc_assignments is None:
                     continue
                 still_active.append(cluster)
-                marginal_benefit, task_state_after, bottleneck_t_reduction = (
-                    self._simulate_cluster_bandwidth_allocation(cluster)
-                )
+                (
+                    marginal_benefit,
+                    task_state_after,
+                    max_t_reduction,
+                    affects_bottleneck,
+                ) = self._simulate_cluster_bandwidth_allocation(cluster)
                 connectable.append(
                     (
                         marginal_benefit,
                         cluster,
                         oxc_assignments,
                         task_state_after,
-                        bottleneck_t_reduction,
+                        max_t_reduction,
+                        affects_bottleneck,
                     )
                 )
 
             if not connectable:
                 break
 
-            best_benefit, _, best_assignments, best_task_state, _ = max(
+            best_benefit, _, best_assignments, best_task_state, _, _ = max(
                 connectable,
                 key=self._cluster_connect_selection_key,
             )
