@@ -1660,7 +1660,7 @@ class Topology:
             self._commit_cluster_oxc_connections(oxc_assignments)
             self._apply_oxc_assignments_to_link_counts(link_counts, oxc_assignments)
 
-    def _compute_link_theoretical_effective_tps() -> float:
+    def _compute_link_theoretical_effective_tps(self) -> float:
         """
         拓扑内全部任务的理论有效 TPS(用于单链路分配前后对比).
 
