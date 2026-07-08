@@ -1262,10 +1262,10 @@ class Topology:
         全局 max(t) 缩短量, 是否影响瓶颈实例).
         """
         task_snapshot = self._snapshot_task_state()
-        before_tps = self._compute_link_theoretical_effective_tps(1,2)
+        before_tps = self._compute_link_theoretical_effective_tps()
         directed_usage = self._init_cluster_directed_usage(cluster)
         self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
-        after_tps = self._compute_link_theoretical_effective_tps(1,2)
+        after_tps = self._compute_link_theoretical_effective_tps()
         task_state_after = self._snapshot_task_state()
         max_t_reduction, affects_bottleneck = self._cluster_t_reduction_metrics(
             task_snapshot.instance_times,
@@ -1274,7 +1274,7 @@ class Topology:
         self._restore_task_state(task_snapshot)
         fa, _ = sorted(cluster)[0]
         link_bandwidth = self.frames[fa].switches[0].bandwidth
-        marginal_benefit = (after_tps - before_tps) / (len(cluster) * link_bandwidth)
+        marginal_benefit = (after_tps - before_tps)
         return (
             marginal_benefit,
             task_state_after,
@@ -1660,9 +1660,7 @@ class Topology:
             self._commit_cluster_oxc_connections(oxc_assignments)
             self._apply_oxc_assignments_to_link_counts(link_counts, oxc_assignments)
 
-    def _compute_link_theoretical_effective_tps(
-        self, frame_id_a: int, frame_id_b: int
-    ) -> float:
+    def _compute_link_theoretical_effective_tps() -> float:
         """
         拓扑内全部任务的理论有效 TPS(用于单链路分配前后对比).
 
@@ -1877,9 +1875,7 @@ class Topology:
         skip_by_unit = skip_directions_by_unit or {}
         assignments: list[BandwidthUnitAssignment] = []
         time_kwargs = self._marginal_benefit_time_kwargs()
-        before_tps = self._compute_link_theoretical_effective_tps(
-            frame_id_a, frame_id_b
-        )
+        before_tps = self._compute_link_theoretical_effective_tps()
 
         for unit_index in range(BANDWIDTH_UNIT):
             skip_directions = skip_by_unit.get(unit_index, frozenset())
@@ -1898,7 +1894,7 @@ class Topology:
                 break
             assignments.extend(unit_assignments)
 
-        after_tps = self._compute_link_theoretical_effective_tps(frame_id_a, frame_id_b)
+        after_tps = self._compute_link_theoretical_effective_tps()
         link_bandwidth = BANDWIDTH_UNIT * unit_bandwidth
         if link_bandwidth > 0.0:
             total_marginal_benefit = (after_tps - before_tps) / link_bandwidth
