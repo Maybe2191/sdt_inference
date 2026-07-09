@@ -894,28 +894,35 @@ class Topology:
         oxc: 各框对共用 switch_oxc_ports(当前平面/框拓扑下每台 OXC 对任意框对
         可贡献 ports_per_lane 条,跨 OXC 求和即交换机 OXC 侧口总数).
         """
-        _validate_inter_frame_mode(mode)
+        cap = self._max_link_cap_for_mode(
+            mode,
+            max_links_per_pair=max_links_per_pair,
+            switch_oxc_ports=switch_oxc_ports,
+        )
         frame_ids = sorted(self.frames)
+        return {
+            (fa, fb): cap for i, fa in enumerate(frame_ids) for fb in frame_ids[i + 1 :]
+        }
+
+    def _max_link_cap_for_mode(
+        self,
+        mode: str,
+        *,
+        max_links_per_pair: int | None = None,
+        switch_oxc_ports: int | None = None,
+    ) -> int:
+        """单框对物理连接数上限(oxc/uniform 模式下各框对相同)."""
+        _validate_inter_frame_mode(mode)
         oxc_ports = (
             self.switch_oxc_ports if switch_oxc_ports is None else switch_oxc_ports
         )
         if mode == "uniform":
             if max_links_per_pair is not None:
-                cap = max_links_per_pair
-            else:
-                cap = uniform_max_links_per_frame_pair(
-                    len(self.frames), switch_oxc_ports=oxc_ports
-                )
-            return {
-                (fa, fb): cap
-                for i, fa in enumerate(frame_ids)
-                for fb in frame_ids[i + 1 :]
-            }
-
-        cap = oxc_ports
-        return {
-            (fa, fb): cap for i, fa in enumerate(frame_ids) for fb in frame_ids[i + 1 :]
-        }
+                return max_links_per_pair
+            return uniform_max_links_per_frame_pair(
+                len(self.frames), switch_oxc_ports=oxc_ports
+            )
+        return oxc_ports
 
     def frame_pair_max_links_by_mode(
         self,
@@ -937,8 +944,23 @@ class Topology:
         self._frame_pair_max_links_cache[cache_key] = built
         return built
 
-    def _init_frame_pair_link_counts(self) -> dict[tuple[int, int], int]:
-        """初始化框对连接计数矩阵,各框对已建连接数为 0."""
+    @staticmethod
+    def _frame_pairs_from_clusters(
+        clusters: Collection[frozenset[tuple[int, int]]],
+    ) -> frozenset[tuple[int, int]]:
+        """合并各批次内的无向物理链路(即全部有流量框对)."""
+        pairs: set[tuple[int, int]] = set()
+        for cluster in clusters:
+            pairs.update(cluster)
+        return frozenset(pairs)
+
+    def _init_frame_pair_link_counts(
+        self,
+        traffic_pairs: Collection[tuple[int, int]] | None = None,
+    ) -> dict[tuple[int, int], int]:
+        """初始化框对连接计数;默认仅含 traffic_pairs,缺省则回退为全框对."""
+        if traffic_pairs is not None:
+            return {pair: 0 for pair in traffic_pairs}
         frame_ids = sorted(self.frames)
         return {
             (fa, fb): 0 for i, fa in enumerate(frame_ids) for fb in frame_ids[i + 1 :]
@@ -948,15 +970,23 @@ class Topology:
         self,
         mode: str,
         *,
+        traffic_pairs: Collection[tuple[int, int]] | None = None,
         max_links_per_pair: int | None = None,
         switch_oxc_ports: int | None = None,
     ) -> dict[tuple[int, int], int]:
-        """初始化框对物理连接数上限矩阵."""
-        return self.frame_pair_max_links_by_mode(
+        """初始化框对物理连接数上限;traffic_pairs 非 None 时只建稀疏表."""
+        if traffic_pairs is None:
+            return self.frame_pair_max_links_by_mode(
+                mode,
+                max_links_per_pair=max_links_per_pair,
+                switch_oxc_ports=switch_oxc_ports,
+            )
+        cap = self._max_link_cap_for_mode(
             mode,
             max_links_per_pair=max_links_per_pair,
             switch_oxc_ports=switch_oxc_ports,
         )
+        return {pair: cap for pair in traffic_pairs}
 
     def _max_links_per_frame_pair_for_mode(
         self,
@@ -2112,8 +2142,11 @@ class Topology:
         active_clusters: list[frozenset[tuple[int, int]]] = list(
             self.partition_link_clusters()
         )
-        link_counts = self._init_frame_pair_link_counts()
-        max_links_by_pair = self._init_frame_pair_link_limits("oxc")
+        traffic_pairs = self._frame_pairs_from_clusters(active_clusters)
+        link_counts = self._init_frame_pair_link_counts(traffic_pairs)
+        max_links_by_pair = self._init_frame_pair_link_limits(
+            "oxc", traffic_pairs=traffic_pairs
+        )
         self.preprocess_traffic_links(
             active_clusters,
             link_counts,
@@ -2175,9 +2208,11 @@ class Topology:
         active_clusters: list[frozenset[tuple[int, int]]] = list(
             self.partition_link_clusters()
         )
-        link_counts = self._init_frame_pair_link_counts()
+        traffic_pairs = self._frame_pairs_from_clusters(active_clusters)
+        link_counts = self._init_frame_pair_link_counts(traffic_pairs)
         max_links_by_pair = self._init_frame_pair_link_limits(
             "uniform",
+            traffic_pairs=traffic_pairs,
             max_links_per_pair=max_links_per_pair,
             switch_oxc_ports=switch_oxc_ports,
         )
