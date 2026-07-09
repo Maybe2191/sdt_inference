@@ -2536,8 +2536,18 @@ def print_inference_task_summary(
             print(f"      ({fa} -> {fb}): {dv:.6g} Gb")
 
 
-def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
+def run_task_suite(
+    task_name: str,
+    *,
+    mode: str,
+    t_mode: str,
+    profile: bool = False,
+) -> Path:
     """读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
+    from contextlib import nullcontext
+
+    from perf_profile import format_case_summary_lines, get_session
+
     task_dir = resolve_task_dir(task_name)
     output_path = resolve_algorithm_output_path(task_name, mode, t_mode)
     config_path = resolve_task_config_path(task_name)
@@ -2548,62 +2558,70 @@ def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
         )
     config = load_task_config(config_path)
 
+    perf_session = get_session()
     with AlgorithmRunOutput(output_path) as run_output:
-        topo, topology_path, num_frames, cards_per_frame = (
-            build_topology_from_task_config(
-                config,
-                output_dir=task_dir,
+        with perf_session.case(task_name) if profile else nullcontext():
+            topo, topology_path, num_frames, cards_per_frame = (
+                build_topology_from_task_config(
+                    config,
+                    output_dir=task_dir,
+                )
             )
-        )
-        topo.run_output = run_output  # 这是浅拷贝，两个变量指向同一个 AlgorithmRunOutput 对象，也就是说它们最终写入同一个文件
+            topo.run_output = run_output  # 这是浅拷贝，两个变量指向同一个 AlgorithmRunOutput 对象，也就是说它们最终写入同一个文件
 
-        run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
+            run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
 
-        for entry in iter_task_entries(config):
-            task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
-            topo.add_task(task)
-        topo.instance_time_mode = (
-            InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
-        )
-        run_output.write_line(
-            f"=== inter-frame: {mode} "
-            f"(task={task_name}, frames={num_frames}, "
-            f"cards_per_frame={cards_per_frame}, t_mode={t_mode}) ==="
-        )
-        if mode == "oxc":
-            run_oxc_inter_frame_connection(topo)
-        else:
-            run_uniform_inter_frame_connection(topo)
-        n_links = sum(
-            sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs()
-        )
-        run_output.write_line(f"OXC 内部物理连接总数: {n_links}")
-        links_by_pair = topo._count_inter_frame_links_by_pair()
-        frame_ids = sorted(topo.frames)
-        for line in format_frame_link_count_matrix(
-            frame_ids, links_by_pair
-        ).splitlines():
-            run_output.write_line(line)
-
-        tps_result = topo.compute_effective_tps()
-        run_output.write_line(
-            f"有效 TPS: {tps_result.effective_tps:.6g} "
-            f"(satisfying_tokens={tps_result.satisfying_tokens}, "
-            f"max_instance_time_s={tps_result.max_instance_time_s:.6g})"
-        )
-        for detail in tps_result.task_details:
+            for entry in iter_task_entries(config):
+                task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
+                topo.add_task(task)
+            topo.instance_time_mode = (
+                InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
+            )
             run_output.write_line(
-                f"  task {detail.task_name!r}: ttft={detail.ttft_s:.6g}s, "
-                f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
-                f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
+                f"=== inter-frame: {mode} "
+                f"(task={task_name}, frames={num_frames}, "
+                f"cards_per_frame={cards_per_frame}, t_mode={t_mode}) ==="
             )
-        run_output.write_line(
-            "=== final bandwidth allocation by task / stage / pool pair ==="
-        )
-        for task in topo.iter_tasks():
-            for line in format_task_bandwidth_allocation_lines(task):
+            if mode == "oxc":
+                run_oxc_inter_frame_connection(topo)
+            else:
+                run_uniform_inter_frame_connection(topo)
+            n_links = sum(
+                sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs()
+            )
+            run_output.write_line(f"OXC 内部物理连接总数: {n_links}")
+            links_by_pair = topo._count_inter_frame_links_by_pair()
+            frame_ids = sorted(topo.frames)
+            for line in format_frame_link_count_matrix(
+                frame_ids, links_by_pair
+            ).splitlines():
                 run_output.write_line(line)
+
+            tps_result = topo.compute_effective_tps()
+            run_output.write_line(
+                f"有效 TPS: {tps_result.effective_tps:.6g} "
+                f"(satisfying_tokens={tps_result.satisfying_tokens}, "
+                f"max_instance_time_s={tps_result.max_instance_time_s:.6g})"
+            )
+            for detail in tps_result.task_details:
+                run_output.write_line(
+                    f"  task {detail.task_name!r}: ttft={detail.ttft_s:.6g}s, "
+                    f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
+                    f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
+                )
+            run_output.write_line(
+                "=== final bandwidth allocation by task / stage / pool pair ==="
+            )
+            for task in topo.iter_tasks():
+                for line in format_task_bandwidth_allocation_lines(task):
+                    run_output.write_line(line)
+
         run_output.write_line(f"算法输出文件: {output_path.resolve()}")
+        if profile and perf_session.case_records:
+            record = perf_session.case_records[-1]
+            if record.task_name == task_name:
+                for line in format_case_summary_lines(record):
+                    run_output.write_line(line)
     return output_path
 
 
@@ -2635,11 +2653,28 @@ def main() -> None:
             "limit 用全实例 ttft_limit+tbt_limit*(output_tokens-1) 的最大值"
         ),
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="采集各用例 wall clock 与 Topology 热点函数耗时,写入对应用例输出文件末尾",
+    )
     args = parser.parse_args()
+
+    profile = args.profile
+    if profile:
+        from perf_profile import get_session, instrument_topology
+
+        instrument_topology(Topology)
+        get_session().enable()
 
     task_names = parse_task_names(args.task_name)
     for task_name in task_names:
-        run_task_suite(task_name, mode=args.mode, t_mode=args.t_mode)
+        run_task_suite(
+            task_name,
+            mode=args.mode,
+            t_mode=args.t_mode,
+            profile=profile,
+        )
 
 
 if __name__ == "__main__":
