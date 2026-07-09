@@ -39,6 +39,13 @@ def _new_zero_link_matrix(port_count: int) -> np.ndarray:
     return np.zeros((port_count, port_count), dtype=np.int8)
 
 
+def free_ports_bitmap(matrix: np.ndarray) -> np.ndarray:
+    """端口完全空闲(行、列均无连接)时为 True."""
+    rows_all_zero = np.all(matrix == 0, axis=1)
+    cols_all_zero = np.all(matrix == 0, axis=0)
+    return rows_all_zero & cols_all_zero
+
+
 def _validate_internal_link_matrix(matrix: np.ndarray, port_count: int) -> None:
     if matrix.shape != (port_count, port_count):
         raise ValueError(
@@ -67,6 +74,10 @@ class OXC:
     internal_link_matrix: np.ndarray = field(
         default_factory=lambda: np.empty((0, 0), dtype=np.int8)
     )
+    _frame_ports_by_id: dict[int, tuple[int, ...]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _free_ports: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.port_count < 0:
@@ -85,17 +96,40 @@ class OXC:
                 f"(oxc_id={self.oxc_id!r})"
             )
 
-    def _oxc_ports_for_frame(self, frame_id: int) -> list[int]:
+    def _invalidate_frame_ports_cache(self) -> None:
+        self._frame_ports_by_id.clear()
+
+    def _invalidate_free_ports_cache(self) -> None:
+        self._free_ports = None
+
+    def _ensure_free_ports(self) -> np.ndarray:
+        cached = self._free_ports
+        if cached is not None:
+            return cached
+        self._free_ports = free_ports_bitmap(self.internal_link_matrix)
+        return self._free_ports
+
+    @staticmethod
+    def free_ports_bitmap(matrix: np.ndarray) -> np.ndarray:
+        return free_ports_bitmap(matrix)
+
+    def _oxc_ports_for_frame(self, frame_id: int) -> tuple[int, ...]:
         """返回 port_switch_attachment 中接在指定框上的全部 OXC 端口(可多个)."""
-        ports = sorted(
-            oxc_port
-            for oxc_port, conn in self.port_switch_attachment.items()
-            if self.switch_id_to_frame.get(conn.node_id) == frame_id
+        cached = self._frame_ports_by_id.get(frame_id)
+        if cached is not None:
+            return cached
+        ports = tuple(
+            sorted(
+                oxc_port
+                for oxc_port, conn in self.port_switch_attachment.items()
+                if self.switch_id_to_frame.get(conn.node_id) == frame_id
+            )
         )
         if not ports:
             raise ValueError(
                 f"no oxc port attached to frame {frame_id} (oxc_id={self.oxc_id!r})"
             )
+        self._frame_ports_by_id[frame_id] = ports
         return ports
 
     def _pick_oxc_port_pair_for_frames(
@@ -103,12 +137,13 @@ class OXC:
         frame_id_a: int,
         frame_id_b: int,
         link_matrix: np.ndarray | None = None,
+        *,
+        free_ports: np.ndarray | None = None,
     ) -> tuple[int, int]:
         """在两侧框的 OXC 端口中任选一对尚未内部连通的端口."""
-        matrix = self.internal_link_matrix if link_matrix is None else link_matrix
-        rows_all_zero = np.all(matrix == 0, axis=1)
-        cols_all_zero = np.all(matrix == 0, axis=0)
-        free_ports = rows_all_zero & cols_all_zero
+        if free_ports is None:
+            matrix = self.internal_link_matrix if link_matrix is None else link_matrix
+            free_ports = self.free_ports_bitmap(matrix)
         for port_a in self._oxc_ports_for_frame(frame_id_a):
             if not free_ports[port_a]:
                 continue
@@ -125,25 +160,27 @@ class OXC:
         frame_a: int,
         frame_b: int,
         link_matrix: np.ndarray | None = None,
+        *,
+        free_ports: np.ndarray | None = None,
     ) -> bool:
         """
         判断能否在 frame_a 与 frame_b 之间再增加一条内部连接.
 
-        在 link_matrix(默认 self.internal_link_matrix)上判断:
-        两框不同,两侧各有至少一个已附着 OXC 口,且存在一对尚未连通的端口.
+        free_ports 非 None 时直接复用,避免重复扫描矩阵.
         """
         if frame_a == frame_b:
             return False
-        matrix = self.internal_link_matrix if link_matrix is None else link_matrix
-        _validate_internal_link_matrix(matrix, self.port_count)
         try:
             ports_a = self._oxc_ports_for_frame(frame_a)
             ports_b = self._oxc_ports_for_frame(frame_b)
         except ValueError:
             return False
-        rows_all_zero = np.all(matrix == 0, axis=1)
-        cols_all_zero = np.all(matrix == 0, axis=0)
-        free_ports = rows_all_zero & cols_all_zero
+        if free_ports is None:
+            if link_matrix is None:
+                free_ports = self._ensure_free_ports()
+            else:
+                _validate_internal_link_matrix(link_matrix, self.port_count)
+                free_ports = self.free_ports_bitmap(link_matrix)
         return any(
             free_ports[port_a] and free_ports[port_b]
             for port_a in ports_a
@@ -177,13 +214,14 @@ class OXC:
         *,
         allocation_order: Sequence["LinkBandwidthAllocation"] | None = None,
         link_matrix: np.ndarray | None = None,
+        free_ports: np.ndarray | None = None,
     ) -> int:
         """
         按 allocation_order(或 iter_by_benefit_desc) 顺序评估分配堆.
         - -1:堆为空,或首条不可连接
         - >= 0:首条可连;分值=剩余条目优先级从高到低的可连接的数目
 
-        link_matrix 非 None 时在该矩阵副本上模拟,不改变 OXC 实际状态.
+        提供 free_ports 时仅拷贝位图,避免矩阵全量 copy.
         """
         if allocation_order is not None:
             allocations = list(allocation_order)
@@ -191,23 +229,51 @@ class OXC:
             allocations = list(link_bandwidth_allocations.iter_by_benefit_desc())
         if not allocations:
             return -1
+
+        if free_ports is not None:
+            sim_free = free_ports.copy()
+            first = allocations[0]
+            if not self.check_link(
+                first.frame_id_a, first.frame_id_b, free_ports=sim_free
+            ):
+                return -1
+            self.add_link(first.frame_id_a, first.frame_id_b, free_ports=sim_free)
+            score = 0
+            for allocation in allocations[1:]:
+                if self.check_link(
+                    allocation.frame_id_a,
+                    allocation.frame_id_b,
+                    free_ports=sim_free,
+                ):
+                    self.add_link(
+                        allocation.frame_id_a,
+                        allocation.frame_id_b,
+                        free_ports=sim_free,
+                    )
+                    score += 1
+            return score
+
         base_matrix = self.internal_link_matrix if link_matrix is None else link_matrix
         sim_matrix = base_matrix.copy()
+        sim_free = self.free_ports_bitmap(sim_matrix)
         first = allocations[0]
-        if not self.check_link(first.frame_id_a, first.frame_id_b, sim_matrix):
+        if not self.check_link(first.frame_id_a, first.frame_id_b, free_ports=sim_free):
             return -1
-        self.add_link(first.frame_id_a, first.frame_id_b, sim_matrix)
+        self.add_link(
+            first.frame_id_a, first.frame_id_b, sim_matrix, free_ports=sim_free
+        )
         score = 0
         for allocation in allocations[1:]:
             if self.check_link(
                 allocation.frame_id_a,
                 allocation.frame_id_b,
-                sim_matrix,
+                free_ports=sim_free,
             ):
                 self.add_link(
                     allocation.frame_id_a,
                     allocation.frame_id_b,
                     sim_matrix,
+                    free_ports=sim_free,
                 )
                 score += 1
         return score
@@ -232,28 +298,49 @@ class OXC:
             node_id=switch_id,
             node_port=switch_port,
         )
+        self._invalidate_frame_ports_cache()
 
     def add_link(
         self,
         frame_id_a: int,
         frame_id_b: int,
         link_matrix: np.ndarray | None = None,
+        *,
+        free_ports: np.ndarray | None = None,
     ) -> None:
         """
         按框号在 port_switch_attachment 中各取一侧 OXC 端口(可有多口),
         任选一对尚未连通的端口,在邻接矩阵上置 1(对称).
 
-        link_matrix 为 None 时修改 self.internal_link_matrix;
-        否则在传入矩阵上修改(用于评分等模拟建链,不改变 OXC 实际状态).
+        仅传 free_ports 时只做连通性模拟,不写矩阵.
         """
         if frame_id_a == frame_id_b:
             raise ValueError("frame_id_a and frame_id_b must differ")
+
+        if free_ports is not None and link_matrix is None:
+            port_a, port_b = self._pick_oxc_port_pair_for_frames(
+                frame_id_a, frame_id_b, free_ports=free_ports
+            )
+            free_ports[port_a] = False
+            free_ports[port_b] = False
+            return
+
         matrix = self.internal_link_matrix if link_matrix is None else link_matrix
         port_a, port_b = self._pick_oxc_port_pair_for_frames(
-            frame_id_a, frame_id_b, link_matrix=matrix
+            frame_id_a, frame_id_b, link_matrix=matrix, free_ports=free_ports
         )
         matrix[port_a, port_b] = 1
         matrix[port_b, port_a] = 1
+        if free_ports is not None:
+            free_ports[port_a] = False
+            free_ports[port_b] = False
+        if link_matrix is None:
+            cached_free = self._free_ports
+            if cached_free is not None:
+                cached_free[port_a] = False
+                cached_free[port_b] = False
+            else:
+                self._invalidate_free_ports_cache()
 
     def switch_attachment_at(self, oxc_port: int) -> tuple[int, int] | None:
         """返回 OXC 端口所接 (switch_id, switch_port);无记录则 None."""
