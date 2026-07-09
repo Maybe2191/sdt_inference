@@ -11,10 +11,11 @@ import heapq
 import json
 import math
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Mapping, Sequence, TextIO
+from typing import Iterator, Mapping, Sequence
 
 from switch import ConnInfo, DEFAULT_SWITCH_BANDWIDTH, OXC, Switch
 from task import (
@@ -194,28 +195,33 @@ def parse_task_names(task_names: str) -> list[str]:
 
 
 class AlgorithmRunOutput:
-    """算法运行日志;写入用例目录下的 algorithm_output_{mode}_{t_mode}.txt."""
+    """算法运行日志;先缓存在内存,退出 context 时一次性写入文件."""
 
-    __slots__ = ("path", "_file")
+    __slots__ = ("path", "_lines", "_open")
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._file: TextIO | None = None
+        self._lines: list[str] = []
+        self._open = False
 
     def __enter__(self) -> AlgorithmRunOutput:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self.path.open("w", encoding="utf-8")
+        self._lines = []
+        self._open = True
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        if self._open:
+            self._flush_to_file()
+            self._open = False
+
+    def _flush_to_file(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("\n".join(self._lines) + ("\n" if self._lines else ""), encoding="utf-8")
 
     def write_line(self, text: str = "") -> None:
-        if self._file is None:
+        if not self._open:
             raise RuntimeError("AlgorithmRunOutput is not open")
-        print(text, file=self._file)
+        self._lines.append(text)
 
 
 def load_task_config(path: Path) -> dict:
@@ -733,6 +739,105 @@ class Topology:
             ):
                 involved.append(task)
         return involved
+
+    def _build_stage_link_indices(
+        self,
+        *,
+        use_bandwidth: bool = False,
+    ) -> tuple[
+        dict[tuple[str, tuple[str, str]], set[tuple[int, int]]],
+        dict[tuple[int, int], set[tuple[str, tuple[str, str]]]],
+    ]:
+        """
+        构建 (实例, 通信阶段) 与无向物理链路的互索引.
+
+        use_bandwidth=False 时按 data_volume 统计;True 时按已分配 bandwidth.
+        """
+        stage_to_links: dict[
+            tuple[str, tuple[str, str]], set[tuple[int, int]]
+        ] = {}
+        link_to_stages: dict[
+            tuple[int, int], set[tuple[str, tuple[str, str]]]
+        ] = {}
+        for task in self.iter_tasks():
+            source = (
+                task.bandwidth_by_ordered_pool_pair
+                if use_bandwidth
+                else task.data_volume_by_ordered_pool_pair
+            )
+            for pool_od, inner in source.items():
+                for (directed_from, directed_to), value in inner.items():
+                    if directed_from == directed_to or float(value) <= 0.0:
+                        continue
+                    link = _normalize_frame_pair(directed_from, directed_to)
+                    stage_key = (task.name, pool_od)
+                    stage_to_links.setdefault(stage_key, set()).add(link)
+                    link_to_stages.setdefault(link, set()).add(stage_key)
+        return stage_to_links, link_to_stages
+
+    @staticmethod
+    def _find_link_cluster_from_indices(
+        seed: tuple[int, int],
+        stage_to_links: Mapping[
+            tuple[str, tuple[str, str]], set[tuple[int, int]]
+        ],
+        link_to_stages: Mapping[
+            tuple[int, int], set[tuple[str, tuple[str, str]]]
+        ],
+    ) -> frozenset[tuple[int, int]]:
+        if seed not in link_to_stages:
+            return frozenset({seed})
+
+        visited: set[tuple[int, int]] = {seed}
+        queue: deque[tuple[int, int]] = deque([seed])
+        while queue:
+            link = queue.popleft()
+            for stage_key in link_to_stages.get(link, ()):
+                for other in stage_to_links.get(stage_key, ()):
+                    if other not in visited:
+                        visited.add(other)
+                        queue.append(other)
+        return frozenset(visited)
+
+    def find_link_cluster(
+        self,
+        frame_id_a: int,
+        frame_id_b: int,
+        *,
+        use_bandwidth: bool = False,
+    ) -> frozenset[tuple[int, int]]:
+        """
+        从一根物理链路出发,沿共享 (实例, 通信阶段) 扩展,返回连通链路集合.
+
+        两链路连通当且仅当存在某实例的某通信阶段在两条链路上均有正流量.
+        """
+        seed = _normalize_frame_pair(frame_id_a, frame_id_b)
+        stage_to_links, link_to_stages = self._build_stage_link_indices(
+            use_bandwidth=use_bandwidth
+        )
+        return self._find_link_cluster_from_indices(
+            seed, stage_to_links, link_to_stages
+        )
+
+    def partition_link_clusters(
+        self,
+        *,
+        use_bandwidth: bool = False,
+    ) -> tuple[frozenset[tuple[int, int]], ...]:
+        """将全部有正流量的物理链路划分为互不相交的连通集合."""
+        stage_to_links, link_to_stages = self._build_stage_link_indices(
+            use_bandwidth=use_bandwidth
+        )
+        unvisited = set(link_to_stages.keys())
+        clusters: list[frozenset[tuple[int, int]]] = []
+        while unvisited:
+            seed = unvisited.pop()
+            cluster = self._find_link_cluster_from_indices(
+                seed, stage_to_links, link_to_stages
+            )
+            clusters.append(cluster)
+            unvisited -= cluster
+        return tuple(clusters)
 
     @staticmethod
     def _next_free_unit_index_for_directed_edge(
@@ -1751,7 +1856,8 @@ def run_task_suite(task_name: str, *, mode: str, t_mode: str) -> Path:
             config,
             output_dir=task_dir,
         )
-        topo.run_output = run_output
+        topo.run_output = run_output  # 这是浅拷贝，两个变量指向同一个 AlgorithmRunOutput 对象，也就是说它们最终写入同一个文件
+   
         run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
 
         for entry in iter_task_entries(config):
