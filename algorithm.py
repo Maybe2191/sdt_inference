@@ -136,7 +136,7 @@ def compute_ep_data_volume_gb(
     if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
         return 0.0
     _BITS_PER_GB = 10**9
-    total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 0.2
+    total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 2 * 0.2
     return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -992,8 +992,8 @@ class Topology:
                             best_t_reduction_s = t_reduction_s
                             best_task = infer_task
                             best_pool_pair = pool_od
-            if best_task is not None and best_effect == 0.0:
-                best_effect = best_t_reduction_s
+            # if best_task is not None and best_effect == 0.0:
+            #     best_effect = best_t_reduction_s
             return best_task, best_pool_pair, best_effect
 
         assignments: list[BandwidthUnitAssignment] = []
@@ -1250,8 +1250,6 @@ class Topology:
         if picked is None:
             return None
         selected_oxc, top_allocation = picked
-        if selected_oxc.oxc_id == 199 and top_allocation.frame_id_a == 0 and top_allocation.frame_id_b == 2:
-            print('debug')
         self._commit_link_allocation(selected_oxc, top_allocation)
         for task in self.iter_tasks():
             instance_time_s = self.task_instance_time_s.get(task.name)
