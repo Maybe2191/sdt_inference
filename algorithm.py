@@ -1279,15 +1279,19 @@ class Topology:
     def _simulate_cluster_bandwidth_allocation(
         self,
         cluster: frozenset[tuple[int, int]],
+        *,
+        task_snapshot: TaskStateSnapshot,
+        before_tps: float,
     ) -> tuple[float, TaskStateSnapshot, float, int]:
         """
         模拟批次再分配一轮内部带宽单元.
 
         返回 (单位链路带宽边际效益, 分配后的 task 快照,
         全局 max(t) 缩短量, 是否影响瓶颈实例).
+
+        task_snapshot / before_tps 由调用方在同一轮 while 内、
+        遍历 cluster 之前统一计算并传入.
         """
-        task_snapshot = self._snapshot_task_state()
-        before_tps = self._compute_link_theoretical_effective_tps()
         directed_usage = self._init_cluster_directed_usage(cluster)
         self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
         after_tps = self._compute_link_theoretical_effective_tps()
@@ -1454,6 +1458,7 @@ class Topology:
         阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
 
         分母仍为完整带宽单元;t_reduction_s 为本任务 instance_time 的缩短秒数.
+        peer 的 t 取自 Topology.task_instance_time_s;本 task 的 t 由 bandwidth 现场计算.
         """
         updated_bandwidth = {
             pod: dict(inner)
@@ -1470,28 +1475,41 @@ class Topology:
                 base=updated_bandwidth,
             )
 
-        time_kwargs = self._marginal_benefit_time_kwargs()
-        stage_time_kwargs = {**time_kwargs, "apply_slo_t_degradation": True}
+        if self.instance_time_mode is InstanceTimeMode.LIMIT:
+            fixed_instance_time_s = self._fixed_limit_instance_time_s()
+            current_time_kwargs: dict[str, object] = {
+                "instance_time_mode": InstanceTimeMode.LIMIT,
+                "fixed_instance_time_s": fixed_instance_time_s,
+            }
+            updated_time_kwargs = dict(current_time_kwargs)
+        else:
+            actual_time_kwargs = {
+                "instance_time_mode": InstanceTimeMode.ACTUAL,
+                "task_instance_time_s": self.task_instance_time_s,
+            }
+            current_time_kwargs = actual_time_kwargs
+            updated_ttft, updated_tbt = task.compute_ttft_tbt(updated_bandwidth)
+
         current_nr, current_t, current_instance_time_s = (
             task.compute_bandwidth_growth_marginal_benefit(
                 task.bandwidth_by_ordered_pool_pair,
-                **stage_time_kwargs,
+                **current_time_kwargs,
+                apply_slo_t_degradation=True,
             )
         )
-        updated_time_kwargs = task._time_kwargs_with_bandwidth_instance_time(
-            updated_bandwidth,
-            instance_time_mode=self.instance_time_mode,
-            fixed_instance_time_s=(
-                self._fixed_limit_instance_time_s()
-                if self.instance_time_mode is InstanceTimeMode.LIMIT
-                else None
-            ),
-            task_instance_time_s=time_kwargs.get("task_instance_time_s"),
+        updated_marginal_kwargs = (
+            {
+                **current_time_kwargs,
+                "precomputed_ttft": updated_ttft,
+                "precomputed_tbt": updated_tbt,
+            }
+            if self.instance_time_mode is not InstanceTimeMode.LIMIT
+            else current_time_kwargs
         )
         updated_nr, updated_t, updated_instance_time_s = (
             task.compute_bandwidth_growth_marginal_benefit(
                 updated_bandwidth,
-                **updated_time_kwargs,
+                **updated_marginal_kwargs,
                 apply_slo_t_degradation=True,
             )
         )
@@ -1585,9 +1603,7 @@ class Topology:
                 edges = self._stage_directed_edges_in_cluster(task, pool_od, cluster)
                 if not edges:
                     continue
-                unit_bandwidth = self._unit_bandwidth_for_frame(
-                    min(directed_from for directed_from, _ in edges)
-                )
+                unit_bandwidth = self._unit_bandwidth_for_frame(edges[0][0])
                 shares = self._compute_capped_stage_unit_shares(
                     task,
                     pool_od,
@@ -1632,11 +1648,13 @@ class Topology:
                     directed_to,
                     pool_od,
                     delta,
-                    sync_time=True,
+                    sync_time=False,
                 )
                 directed_usage[directed_edge] = (
                     directed_usage.get(directed_edge, 0.0) + delta
                 )
+            self._update_task_instance_time(task.name)
+            bottleneck_names = self._bottleneck_task_names()
 
             saturated_edges = [
                 directed_edge
@@ -2073,6 +2091,8 @@ class Topology:
     ) -> None:
         """按批次边际效益贪心迭代建链并提交带宽."""
         while active_clusters:
+            task_snapshot = self._snapshot_task_state()
+            before_tps = self._compute_link_theoretical_effective_tps()
             connectable: list[
                 tuple[
                     float,
@@ -2099,7 +2119,11 @@ class Topology:
                     task_state_after,
                     max_t_reduction,
                     affects_bottleneck,
-                ) = self._simulate_cluster_bandwidth_allocation(cluster)
+                ) = self._simulate_cluster_bandwidth_allocation(
+                    cluster,
+                    task_snapshot=task_snapshot,
+                    before_tps=before_tps,
+                )
                 connectable.append(
                     (
                         marginal_benefit,

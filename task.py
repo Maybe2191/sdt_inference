@@ -580,6 +580,8 @@ class InferenceTask:
         task_instance_time_s: Mapping[str, float] | None = None,
         apply_slo_t_degradation: bool = False,
         slo_t_degradation_factor: float = DEFAULT_SLO_T_DEGRADATION_FACTOR,
+        precomputed_ttft: TTFTComponents | None = None,
+        precomputed_tbt: TBTComponents | None = None,
     ) -> tuple[float, float, float]:
         """
         带宽增长边际效益的分子与分母.
@@ -591,21 +593,28 @@ class InferenceTask:
           LIMIT 模式下为 fixed_instance_time_s(全实例门限时间的最大值).
           本用例 SLO 未满足时整段 t 乘以 slo_t_degradation_factor;
         原边际效益为 Nr / t.
+
+        precomputed_ttft/tbt 非 None 时跳过 compute_ttft_tbt,复用已有结果.
         """
         if self.ttft_limit_s is None or self.tbt_limit_s is None:
             raise ValueError("ttft_limit_s and tbt_limit_s must be set")
         if self.output_tokens is None or self.batch_size is None:
             raise ValueError("output_tokens and batch_size must be set")
 
-        next_ttft, next_tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
+        if precomputed_ttft is not None and precomputed_tbt is not None:
+            next_ttft, next_tbt = precomputed_ttft, precomputed_tbt
+        else:
+            next_ttft, next_tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
         tbt_s = next_tbt.total_s(self.model_layers)
         ttft_s = next_ttft.total_s()
-        next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
-        next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
         if ttft_s <= self.ttft_limit_s:
             next_sigmod_ttft = 1.0
+        else:
+            next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
         if tbt_s <= self.tbt_limit_s:
             next_sigmod_tbt = 1.0
+        else:
+            next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
         if tbt_s <= 0.0:
             raise ValueError(f"TBT must be positive, got {tbt_s}")
         gamma_r = self.output_tokens * self.batch_size
