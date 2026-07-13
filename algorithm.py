@@ -26,7 +26,10 @@ from task import (
     PoolKind,
     TBT_STAGE_POOL_PAIRS,
     TTFT_STAGE_POOL_PAIRS,
+    TaskInstanceTiming,
+    instance_timing_from_ttft_tbt,
     max_limit_instance_time_s,
+    task_instance_time_s_map,
 )
 
 BANDWIDTH_UNIT = 10
@@ -534,7 +537,7 @@ class TaskStateSnapshot:
     """各任务 bandwidth 与 Topology.task_instance_time_s 的快照(估算回滚用)."""
 
     bandwidths: dict[str, dict[tuple[str, str], dict[tuple[int, int], float]]]
-    instance_times: dict[str, float]
+    instance_timings: dict[str, TaskInstanceTiming]
 
 
 @dataclass(frozen=True)
@@ -583,7 +586,7 @@ class Topology:
     tasks: dict[str, InferenceTask] = field(default_factory=dict)
     link_allocation_top_k: int = 10
     instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
-    task_instance_time_s: dict[str, float] = field(default_factory=dict)
+    task_instance_time_s: dict[str, TaskInstanceTiming] = field(default_factory=dict)
     switch_ports_to_cards: int = SWITCH_CARD_PORT_END
     switch_oxc_ports: int = SWITCH_CARD_PORT_END
     run_output: AlgorithmRunOutput | None = field(
@@ -667,20 +670,30 @@ class Topology:
         """LIMIT 模式:全部实例 ttft_limit + tbt_limit*(output_tokens-1) 的最大值."""
         return max_limit_instance_time_s(self.iter_tasks())
 
-    def _update_task_instance_time(self, task_name: str) -> float:
-        """按 task 当前 bandwidth 重算 t 并写入 task_instance_time_s."""
+    def _update_task_instance_time(self, task_name: str) -> TaskInstanceTiming:
+        """按 task 当前 bandwidth 重算 t/ttft/tbt 并写入 task_instance_time_s."""
         task = self.task_at(task_name)
         if task is None:
             raise ValueError(f"unknown task {task_name!r}")
         ttft, tbt = task.refresh_current_ttft_tbt()
-        instance_time_s = task.instance_time_s(ttft, tbt)
-        self.task_instance_time_s[task_name] = instance_time_s
-        return instance_time_s
+        timing = instance_timing_from_ttft_tbt(task, ttft, tbt)
+        self.task_instance_time_s[task_name] = timing
+        return timing
 
     def _refresh_all_task_instance_times(self) -> None:
         """全量刷新各 task 的 task_instance_time_s."""
         for task in self.iter_tasks():
             self._update_task_instance_time(task.name)
+
+    def _peer_instance_time_s_map(self) -> dict[str, float]:
+        """ACTUAL 模式下 peer 实例时间映射;缺失 task 按当前 bandwidth 补全."""
+        peer_times = task_instance_time_s_map(self.task_instance_time_s)
+        for task in self.iter_tasks():
+            if task.name in peer_times:
+                continue
+            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+            peer_times[task.name] = task.instance_time_s(ttft, tbt)
+        return peer_times
 
     def _apply_directed_stage_bandwidth(
         self,
@@ -703,12 +716,7 @@ class Topology:
                 "instance_time_mode": InstanceTimeMode.LIMIT,
                 "fixed_instance_time_s": self._fixed_limit_instance_time_s(),
             }
-        task_instance_time_s = dict(self.task_instance_time_s)
-        for task in self.iter_tasks():
-            if task.name in task_instance_time_s:
-                continue
-            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
-            task_instance_time_s[task.name] = task.instance_time_s(ttft, tbt)
+        task_instance_time_s = self._peer_instance_time_s_map()
         return {
             "instance_time_mode": InstanceTimeMode.ACTUAL,
             "task_instance_time_s": task_instance_time_s,
@@ -724,7 +732,7 @@ class Topology:
                 }
                 for name, task in self.tasks.items()
             },
-            instance_times=dict(self.task_instance_time_s),
+            instance_timings=dict(self.task_instance_time_s),
         )
 
     def _restore_task_state(self, snapshot: TaskStateSnapshot) -> None:
@@ -735,7 +743,7 @@ class Topology:
             task.bandwidth_by_ordered_pool_pair = {
                 pool_od: dict(inner) for pool_od, inner in bw.items()
             }
-        self.task_instance_time_s = dict(snapshot.instance_times)
+        self.task_instance_time_s = dict(snapshot.instance_timings)
 
     def _snapshot_oxc_state(self) -> OxcStateSnapshot:
         return OxcStateSnapshot(
@@ -1228,16 +1236,18 @@ class Topology:
 
     @staticmethod
     def _cluster_t_reduction_metrics(
-        before_times: Mapping[str, float],
-        after_times: Mapping[str, float],
+        before_timings: Mapping[str, TaskInstanceTiming],
+        after_timings: Mapping[str, TaskInstanceTiming],
     ) -> tuple[float, int]:
         """
         返回 (全局最大 instance_time 缩短量, 是否影响瓶颈实例).
 
         是否影响瓶颈:任一瓶颈实例 t 缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
         """
-        if not before_times:
+        if not before_timings:
             return 0.0, 0
+        before_times = task_instance_time_s_map(before_timings)
+        after_times = task_instance_time_s_map(after_timings)
         max_t = max(before_times.values())
         bottleneck_names = frozenset(
             name for name, t in before_times.items() if t == max_t
@@ -1297,8 +1307,8 @@ class Topology:
         after_tps = self._compute_link_theoretical_effective_tps()
         task_state_after = self._snapshot_task_state()
         max_t_reduction, affects_bottleneck = self._cluster_t_reduction_metrics(
-            task_snapshot.instance_times,
-            task_state_after.instance_times,
+            task_snapshot.instance_timings,
+            task_state_after.instance_timings,
         )
         self._restore_task_state(task_snapshot)
         fa, _ = sorted(cluster)[0]
@@ -1485,9 +1495,15 @@ class Topology:
         else:
             actual_time_kwargs = {
                 "instance_time_mode": InstanceTimeMode.ACTUAL,
-                "task_instance_time_s": self.task_instance_time_s,
+                "task_instance_time_s": task_instance_time_s_map(
+                    self.task_instance_time_s
+                ),
             }
-            current_time_kwargs = actual_time_kwargs
+            current_time_kwargs = {
+                **actual_time_kwargs,
+                "precomputed_ttft": self.task_instance_time_s[task.name].ttft,
+                "precomputed_tbt": self.task_instance_time_s[task.name].tbt,
+            }
             updated_ttft, updated_tbt = task.compute_ttft_tbt(updated_bandwidth)
 
         current_nr, current_t, current_instance_time_s = (
@@ -1654,7 +1670,7 @@ class Topology:
                     directed_usage.get(directed_edge, 0.0) + delta
                 )
             self._update_task_instance_time(task.name)
-            bottleneck_names = self._bottleneck_task_names()
+            # bottleneck_names = self._bottleneck_task_names()
 
             saturated_edges = [
                 directed_edge
@@ -1956,10 +1972,11 @@ class Topology:
 
     def _bottleneck_task_names(self) -> frozenset[str]:
         """完成时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
-        times = dict(self.task_instance_time_s)
+        times = task_instance_time_s_map(self.task_instance_time_s)
         for task in self.iter_tasks():
             if task.name not in times:
-                times[task.name] = self._update_task_instance_time(task.name)
+                timing = self._update_task_instance_time(task.name)
+                times[task.name] = timing.instance_time_s
         if not times:
             return frozenset()
         max_t = max(times.values())
@@ -2070,16 +2087,16 @@ class Topology:
         selected_oxc, top_allocation = picked
         self._commit_link_allocation(selected_oxc, top_allocation)
         for task in self.iter_tasks():
-            instance_time_s = self.task_instance_time_s.get(task.name)
-            if instance_time_s is None:
-                instance_time_s = self._update_task_instance_time(task.name)
-            ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+            timing = self.task_instance_time_s.get(task.name)
+            if timing is None:
+                timing = self._update_task_instance_time(task.name)
             self._write_run_output(
                 f"task = {task.name} oxc = {selected_oxc.oxc_id} "
                 f"frame_a = {top_allocation.frame_id_a} "
                 f"frame_b = {top_allocation.frame_id_b} "
-                f"ttft = {ttft.total_s()} tbt = {tbt.total_s(task.model_layers)} "
-                f"instance_time = {instance_time_s}"
+                f"ttft = {timing.ttft.total_s()} "
+                f"tbt = {timing.tbt.total_s(task.model_layers)} "
+                f"instance_time = {timing.instance_time_s}"
             )
         return top_allocation
 

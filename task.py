@@ -245,6 +245,35 @@ class TBTComponents:
         return _latency_add_serial(self.ka_s, self.fa_s * model_layers)
 
 
+@dataclass(frozen=True)
+class TaskInstanceTiming:
+    """单任务实例时间及其 TTFT/TBT 分量."""
+
+    instance_time_s: float
+    ttft: TTFTComponents
+    tbt: TBTComponents
+
+
+def instance_timing_from_ttft_tbt(
+    task: InferenceTask,
+    ttft: TTFTComponents,
+    tbt: TBTComponents,
+) -> TaskInstanceTiming:
+    """由 TTFT/TBT 分量构建实例时间记录."""
+    return TaskInstanceTiming(
+        instance_time_s=task.instance_time_s(ttft, tbt),
+        ttft=ttft,
+        tbt=tbt,
+    )
+
+
+def task_instance_time_s_map(
+    timings: Mapping[str, TaskInstanceTiming],
+) -> dict[str, float]:
+    """从 TaskInstanceTiming 表提取 instance_time_s 映射(供边际效益等使用)."""
+    return {name: timing.instance_time_s for name, timing in timings.items()}
+
+
 def _stage_latency_s(
     pool_od: tuple[str, str],
     data_volume: Mapping[tuple[str, str], Mapping[tuple[int, int], float]],
