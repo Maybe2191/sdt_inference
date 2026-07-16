@@ -590,6 +590,17 @@ class EffectiveTpsResult:
 	task_details: tuple[TaskTpsDetail, ...]
 
 
+@dataclass(frozen=True)
+class TheoreticalTpsState:
+	"""可供 cluster 模拟增量更新的理论 TPS 状态."""
+
+	effective_tps: float
+	sum_nr: float
+	nr_by_task: dict[str, float]
+	degraded_task_names: frozenset[str]
+	instance_times_desc: tuple[tuple[float, str], ...]
+
+
 @dataclass
 class Frame:
 	"""单框:一组交换机."""
@@ -1344,7 +1355,7 @@ class Topology:
 		cluster: frozenset[tuple[int, int]],
 		*,
 		task_snapshot: TaskStateSnapshot,
-		before_tps: float,
+		before_tps_state: TheoreticalTpsState,
 	) -> tuple[float, TaskStateSnapshot, float, int]:
 		"""
 		模拟批次再分配一轮内部带宽单元.
@@ -1352,19 +1363,23 @@ class Topology:
 		返回 (单位链路带宽边际效益, 分配后的 task 快照,
 		全局 max(t) 缩短量, 是否影响瓶颈实例).
 
-		task_snapshot / before_tps 由调用方在同一轮 while 内、
+		task_snapshot / before_tps_state 由调用方在同一轮 while 内、
 		遍历 cluster 之前统一计算并传入.
 		"""
 		directed_usage = self._init_cluster_directed_usage(cluster)
 		self._preprocess_cluster_bandwidth_units(cluster, directed_usage)
-		after_tps = self._compute_link_theoretical_effective_tps()
 		task_state_after = self._snapshot_task_state()
+		after_tps = self._compute_incremental_after_tps(
+			before_tps_state,
+			task_snapshot.instance_timings,
+			task_state_after.instance_timings,
+		)
 		max_t_reduction, affects_bottleneck = self._cluster_t_reduction_metrics(
 			task_snapshot.instance_timings,
 			task_state_after.instance_timings,
 		)
 		self._restore_task_state(task_snapshot)
-		marginal_benefit = (after_tps - before_tps)
+		marginal_benefit = after_tps - before_tps_state.effective_tps
 		return (
 			marginal_benefit,
 			task_state_after,
@@ -1849,39 +1864,122 @@ class Topology:
 			self._apply_oxc_assignments_to_link_counts(link_counts, oxc_assignments)
 
 	def _compute_link_theoretical_effective_tps(self) -> float:
-		"""
-		拓扑内全部任务的理论有效 TPS(用于单链路分配前后对比).
+		"""全量计算当前理论有效 TPS."""
+		return self._build_theoretical_tps_state().effective_tps
 
-		sum(各 task 的 Nr) / max(各 task 的 t);无任务或 max(t)<=0 时返回 0.
-		t 由 instance_time_mode 决定: ACTUAL 取各用例 max(t)(本用例实时 ttft/tbt,
-		其余用例取 Topology.task_instance_time_s),本用例 SLO 未满足时整段 t 乘劣化系数;
-		LIMIT 取全实例门限时间最大值.
-		frame_id_a/b 保留供调用方标识链路上下文,不参与聚合范围.
-		"""
-		time_kwargs = self._marginal_benefit_time_kwargs()
-		if self.instance_time_mode is not InstanceTimeMode.LIMIT:
-			time_kwargs = {**time_kwargs, "apply_slo_t_degradation": True}
-		sum_nr = 0.0
+	def _theoretical_tps_from_aggregates(
+		self,
+		sum_nr: float,
+		max_instance_time_s: float,
+		degraded_task_count: int,
+		task_count: int,
+	) -> float:
+		"""由增量聚合值计算理论 TPS."""
+		if task_count <= 0:
+			return 0.0
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			max_t = self._fixed_limit_instance_time_s()
-			for task in self.iter_tasks():
-				nr, _, _ = task.compute_bandwidth_growth_marginal_benefit(
-					task.bandwidth_by_ordered_pool_pair,
-					**time_kwargs,
-				)
-				sum_nr += nr
 		else:
-			max_t = 0.0
-			for task in self.iter_tasks():
-				nr, t, _ = task.compute_bandwidth_growth_marginal_benefit(
-					task.bandwidth_by_ordered_pool_pair,
-					**time_kwargs,
-				)
-				sum_nr += nr
-				max_t = max(max_t, t)
+			multipliers: list[float] = []
+			if degraded_task_count > 0:
+				multipliers.append(DEFAULT_SLO_T_DEGRADATION_FACTOR)
+			if degraded_task_count < task_count:
+				multipliers.append(1.0)
+			max_t = max_instance_time_s * max(multipliers)
 		if max_t <= 0.0 or not math.isfinite(max_t):
 			return 0.0
 		return sum_nr / max_t
+
+	def _build_theoretical_tps_state(
+		self,
+		timings: Mapping[str, TaskInstanceTiming] | None = None,
+	) -> TheoreticalTpsState:
+		"""全量构建一次理论 TPS 状态，供多个 cluster 模拟复用."""
+		timing_by_task = self.task_instance_time_s if timings is None else timings
+		nr_by_task: dict[str, float] = {}
+		degraded_task_names: set[str] = set()
+		instance_times: list[tuple[float, str]] = []
+		for task in self.iter_tasks():
+			timing = timing_by_task.get(task.name)
+			if timing is None:
+				ttft, tbt = task.compute_ttft_tbt(
+					task.bandwidth_by_ordered_pool_pair
+				)
+				timing = instance_timing_from_ttft_tbt(task, ttft, tbt)
+			nr_by_task[task.name] = task.compute_slo_adjusted_tokens(
+				timing.ttft, timing.tbt
+			)
+			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
+				degraded_task_names.add(task.name)
+			instance_times.append((timing.instance_time_s, task.name))
+
+		instance_times_desc = tuple(
+			sorted(instance_times, key=lambda item: (-item[0], item[1]))
+		)
+		sum_nr = sum(nr_by_task.values())
+		max_instance_time_s = (
+			instance_times_desc[0][0] if instance_times_desc else 0.0
+		)
+		effective_tps = self._theoretical_tps_from_aggregates(
+			sum_nr,
+			max_instance_time_s,
+			len(degraded_task_names),
+			len(nr_by_task),
+		)
+		return TheoreticalTpsState(
+			effective_tps=effective_tps,
+			sum_nr=sum_nr,
+			nr_by_task=nr_by_task,
+			degraded_task_names=frozenset(degraded_task_names),
+			instance_times_desc=instance_times_desc,
+		)
+
+	def _compute_incremental_after_tps(
+		self,
+		before_state: TheoreticalTpsState,
+		before_timings: Mapping[str, TaskInstanceTiming],
+		after_timings: Mapping[str, TaskInstanceTiming],
+	) -> float:
+		"""只重算 timing 发生变化的 task，并增量合成 after TPS."""
+		changed_names = {
+			name
+			for name, after_timing in after_timings.items()
+			if before_timings.get(name) != after_timing
+		}
+		if not changed_names:
+			return before_state.effective_tps
+
+		sum_nr = before_state.sum_nr
+		degraded_task_count = len(before_state.degraded_task_names)
+		max_changed_instance_time_s = 0.0
+		for name in changed_names:
+			task = self.task_at(name)
+			if task is None:
+				continue
+			timing = after_timings[name]
+			sum_nr -= before_state.nr_by_task.get(name, 0.0)
+			sum_nr += task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
+			was_degraded = name in before_state.degraded_task_names
+			is_degraded = not task._satisfies_slo_limits(
+				timing.ttft, timing.tbt
+			)
+			degraded_task_count += int(is_degraded) - int(was_degraded)
+			max_changed_instance_time_s = max(
+				max_changed_instance_time_s, timing.instance_time_s
+			)
+
+		max_unchanged_instance_time_s = 0.0
+		for instance_time_s, name in before_state.instance_times_desc:
+			if name in changed_names:
+				continue
+			max_unchanged_instance_time_s = instance_time_s
+			break
+		return self._theoretical_tps_from_aggregates(
+			sum_nr,
+			max(max_changed_instance_time_s, max_unchanged_instance_time_s),
+			degraded_task_count,
+			len(before_state.nr_by_task),
+		)
 
 	def _assign_bandwidth_unit_index(
 		self,
@@ -2242,7 +2340,9 @@ class Topology:
 		"""按批次边际效益贪心迭代建链并提交带宽."""
 		while active_clusters:
 			task_snapshot = self._snapshot_task_state()
-			before_tps = self._compute_link_theoretical_effective_tps()
+			before_tps_state = self._build_theoretical_tps_state(
+				task_snapshot.instance_timings
+			)
 			connectable: list[
 				tuple[
 					float,
@@ -2272,7 +2372,7 @@ class Topology:
 				) = self._simulate_cluster_bandwidth_allocation(
 					cluster,
 					task_snapshot=task_snapshot,
-					before_tps=before_tps,
+					before_tps_state=before_tps_state,
 				)
 				connectable.append(
 					(

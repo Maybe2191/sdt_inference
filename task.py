@@ -651,6 +651,33 @@ class InferenceTask:
 			and tbt_s <= self.tbt_limit_s
 		)
 
+	def compute_slo_adjusted_tokens(
+		self,
+		ttft: TTFTComponents,
+		tbt: TBTComponents,
+	) -> float:
+		"""计算理论有效 TPS 的分子 Nr，不涉及全局 instance time."""
+		if self.ttft_limit_s is None or self.tbt_limit_s is None:
+			raise ValueError("ttft_limit_s and tbt_limit_s must be set")
+		if self.output_tokens is None or self.batch_size is None:
+			raise ValueError("output_tokens and batch_size must be set")
+
+		ttft_s = ttft.total_s()
+		tbt_s = tbt.total_s(self.model_layers)
+		if tbt_s <= 0.0:
+			raise ValueError(f"TBT must be positive, got {tbt_s}")
+		sigmoid_ttft = (
+			1.0
+			if ttft_s <= self.ttft_limit_s
+			else sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
+		)
+		sigmoid_tbt = (
+			1.0
+			if tbt_s <= self.tbt_limit_s
+			else sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
+		)
+		return self.output_tokens * self.batch_size * sigmoid_ttft * sigmoid_tbt
+
 	def compute_bandwidth_growth_marginal_benefit(
 		self,
 		bandwidth_by_ordered_pool_pair: Mapping[
@@ -687,20 +714,7 @@ class InferenceTask:
 			next_ttft, next_tbt = precomputed_ttft, precomputed_tbt
 		else:
 			next_ttft, next_tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
-		tbt_s = next_tbt.total_s(self.model_layers)
-		ttft_s = next_ttft.total_s()
-		if ttft_s <= self.ttft_limit_s:
-			next_sigmod_ttft = 1.0
-		else:
-			next_sigmod_ttft = sigmoid_from_limit_and_actual(self.ttft_limit_s, ttft_s)
-		if tbt_s <= self.tbt_limit_s:
-			next_sigmod_tbt = 1.0
-		else:
-			next_sigmod_tbt = sigmoid_from_limit_and_actual(self.tbt_limit_s, tbt_s)
-		if tbt_s <= 0.0:
-			raise ValueError(f"TBT must be positive, got {tbt_s}")
-		gamma_r = self.output_tokens * self.batch_size
-		nr = gamma_r * next_sigmod_ttft * next_sigmod_tbt
+		nr = self.compute_slo_adjusted_tokens(next_ttft, next_tbt)
 		if instance_time_mode is InstanceTimeMode.LIMIT:
 			if fixed_instance_time_s is None or fixed_instance_time_s <= 0.0:
 				raise ValueError(
