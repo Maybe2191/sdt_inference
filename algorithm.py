@@ -548,6 +548,25 @@ class OxcStateSnapshot:
 
 
 @dataclass(frozen=True)
+class ClusterStageBandwidthInfo:
+	"""cluster 内单个通信阶段在带宽贪心期间不变的静态信息."""
+
+	task: InferenceTask
+	edges: tuple[tuple[int, int], ...]
+	unit_bandwidth: float
+	ideal_shares: dict[tuple[int, int], float]
+
+
+@dataclass(frozen=True)
+class TaskStageMarginalBaseline:
+	"""同一轮 stage 候选评估中可由同一 task 的全部 stage 复用的当前指标."""
+
+	current_marginal_benefit: float
+	current_instance_time_s: float
+	time_kwargs: dict[str, object]
+
+
+@dataclass(frozen=True)
 class TaskTpsDetail:
 	"""单任务有效 TPS 计算明细."""
 
@@ -600,6 +619,13 @@ class Topology:
 		tuple[str, int | None, int | None],
 		dict[tuple[int, int], int],
 	] = field(default_factory=dict, init=False, repr=False, compare=False)
+	_cluster_stage_bandwidth_indices_cache: dict[
+		frozenset[tuple[int, int]],
+		tuple[
+			dict[tuple[str, tuple[str, str]], ClusterStageBandwidthInfo],
+			dict[tuple[int, int], set[tuple[str, tuple[str, str]]]],
+		],
+	] = field(default_factory=dict, init=False, repr=False, compare=False)
 
 	def __post_init__(self) -> None:
 		for fid, fr in self.frames.items():
@@ -626,11 +652,16 @@ class Topology:
 		if self.run_output is not None:
 			self.run_output.write_line(text)
 
+	def _invalidate_cluster_stage_bandwidth_indices_cache(self) -> None:
+		"""task/frame 静态配置变化后清空 cluster stage 索引缓存."""
+		self._cluster_stage_bandwidth_indices_cache.clear()
+
 	def add_frame(self, frame: Frame) -> None:
 		"""注册一框;frame_id 已存在则抛错."""
 		if frame.frame_id in self.frames:
 			raise ValueError(f"frame_id {frame.frame_id} already in topology")
 		self.frames[frame.frame_id] = frame
+		self._invalidate_cluster_stage_bandwidth_indices_cache()
 
 	def frame_at(self, frame_id: int) -> Frame | None:
 		return self.frames.get(frame_id)
@@ -657,6 +688,7 @@ class Topology:
 		if task.name in self.tasks:
 			raise ValueError(f"task name {task.name!r} already in topology")
 		self.tasks[task.name] = task
+		self._invalidate_cluster_stage_bandwidth_indices_cache()
 
 	def task_at(self, name: str) -> InferenceTask | None:
 		"""按任务名获取 InferenceTask;不存在则 None."""
@@ -1330,8 +1362,6 @@ class Topology:
 			task_state_after.instance_timings,
 		)
 		self._restore_task_state(task_snapshot)
-		fa, _ = sorted(cluster)[0]
-		link_bandwidth = self.frames[fa].switches[0].bandwidth
 		marginal_benefit = (after_tps - before_tps)
 		return (
 			marginal_benefit,
@@ -1357,13 +1387,9 @@ class Topology:
 	def _init_cluster_directed_usage(
 		self, cluster: frozenset[tuple[int, int]]
 	) -> dict[tuple[int, int], float]:
-		"""初始化批次内有向连接的带宽计数(初值 0),供本轮分配跟踪链路容量."""
-		usage: dict[tuple[int, int], float] = {}
-		for directed_from, directed_to in self._collect_traffic_directed_frame_edges():
-			if _normalize_frame_pair(directed_from, directed_to) not in cluster:
-				continue
-			usage[(directed_from, directed_to)] = 0.0
-		return usage
+		"""用缓存的 stage 反向索引初始化批次内有向边带宽计数."""
+		_, stages_by_edge = self._build_cluster_stage_bandwidth_indices(cluster)
+		return {directed_edge: 0.0 for directed_edge in stages_by_edge}
 
 	def _directed_edge_bandwidth_cap(self, directed_from: int) -> float:
 		"""单条有向框边的带宽上限(取源框交换机总带宽)."""
@@ -1386,24 +1412,6 @@ class Topology:
 		]
 		return tuple(sorted(edges))
 
-	def _stages_using_directed_edge_in_cluster(
-		self,
-		directed_edge: tuple[int, int],
-		cluster: frozenset[tuple[int, int]],
-	) -> set[tuple[str, tuple[str, str]]]:
-		"""批次内经过该有向边的全部 (实例, 阶段)."""
-		directed_from, directed_to = directed_edge
-		physical = _normalize_frame_pair(directed_from, directed_to)
-		if physical not in cluster:
-			return set()
-		stages: set[tuple[str, tuple[str, str]]] = set()
-		for task in self.iter_tasks():
-			for pool_od in task.pool_pairs_with_traffic_on_directed_edge(
-				directed_from, directed_to
-			):
-				stages.add((task.name, pool_od))
-		return stages
-
 	def _compute_capped_stage_unit_shares(
 		self,
 		task: InferenceTask,
@@ -1411,6 +1419,8 @@ class Topology:
 		edges: Sequence[tuple[int, int]],
 		unit_bandwidth: float,
 		directed_usage: Mapping[tuple[int, int], float],
+		*,
+		ideal_shares: Mapping[tuple[int, int], float] | None = None,
 	) -> dict[tuple[int, int], float] | None:
 		"""
 		按 data_volume 比例将 unit_bandwidth 分摊到多条有向边,并受各边剩余容量约束.
@@ -1423,37 +1433,37 @@ class Topology:
 			return None
 		if not edges:
 			return None
-		dv_inner = task.data_volume_by_ordered_pool_pair[pool_od]
-		for edge in edges:
-			if (
-				directed_usage.get(edge, 0.0)
-				>= self._directed_edge_bandwidth_cap(edge[0]) - BANDWIDTH_EPS
-			):
-				return None
 
-		total_dv = sum(float(dv_inner[edge]) for edge in edges)
-		ideal = {
-			edge: unit_bandwidth * float(dv_inner[edge]) / total_dv for edge in edges
-		}
-		remaining = {
-			edge: self._directed_edge_bandwidth_cap(edge[0])
-				  - directed_usage.get(edge, 0.0)
-			for edge in edges
-		}
+		if ideal_shares is None:
+			dv_inner = task.data_volume_by_ordered_pool_pair[pool_od]
+			total_dv = sum(float(dv_inner[edge]) for edge in edges)
+			ideal_shares = {
+				edge: unit_bandwidth * float(dv_inner[edge]) / total_dv
+				for edge in edges
+			}
+
 		scale = 1.0
 		for edge in edges:
-			if ideal[edge] <= BANDWIDTH_EPS:
+			remaining = (
+				self._directed_edge_bandwidth_cap(edge[0])
+				- directed_usage.get(edge, 0.0)
+			)
+			if remaining <= BANDWIDTH_EPS:
+				return None
+			ideal_share = ideal_shares[edge]
+			if ideal_share <= BANDWIDTH_EPS:
 				continue
-			scale = min(scale, remaining[edge] / ideal[edge])
+			scale = min(scale, remaining / ideal_share)
 		if scale <= BANDWIDTH_EPS:
 			return None
-		shares = {edge: ideal[edge] * scale for edge in edges}
+		shares = {edge: ideal_shares[edge] * scale for edge in edges}
 		for edge, share in shares.items():
 			if share <= BANDWIDTH_EPS:
 				raise ValueError(
 					f"bandwidth share for directed edge {edge} is below "
 					f"BANDWIDTH_EPS ({BANDWIDTH_EPS}) in stage {pool_od!r} of "
-					f"task {task.name!r}: share={share:.6g}, ideal={ideal[edge]:.6g}, "
+					f"task {task.name!r}: share={share:.6g}, "
+					f"ideal={ideal_shares[edge]:.6g}, "
 					f"scale={scale:.6g}"
 				)
 		return shares
@@ -1482,6 +1492,7 @@ class Topology:
 		pool_od: tuple[str, str],
 		shares: Mapping[tuple[int, int], float],
 		unit_bandwidth: float,
+		baseline: TaskStageMarginalBaseline,
 	) -> tuple[float, float]:
 		"""
 		阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
@@ -1489,57 +1500,27 @@ class Topology:
 		分母仍为完整带宽单元;t_reduction_s 为本任务 instance_time 的缩短秒数.
 		peer 的 t 取自 Topology.task_instance_time_s;本 task 的 t 由 bandwidth 现场计算.
 		"""
-		updated_bandwidth = {
-			pod: dict(inner)
-			for pod, inner in task.bandwidth_by_ordered_pool_pair.items()
-		}
-		for directed_from, directed_to in shares:
-			delta = shares[(directed_from, directed_to)]
-			if delta == 0.0:
-				continue
-			updated_bandwidth = task._accumulate_directed_link_bandwidth_share(
-				directed_from,
-				directed_to,
-				{pool_od: delta},
-				base=updated_bandwidth,
-			)
+		updated_bandwidth = dict(task.bandwidth_by_ordered_pool_pair)
+		source_inner = task.bandwidth_by_ordered_pool_pair.get(pool_od)
+		if source_inner is not None:
+			updated_inner = dict(source_inner)
+			updated_bandwidth[pool_od] = updated_inner
+			for directed_edge, delta in shares.items():
+				if delta == 0.0 or directed_edge not in updated_inner:
+					continue
+				updated_inner[directed_edge] += delta
 
-		if self.instance_time_mode is InstanceTimeMode.LIMIT:
-			fixed_instance_time_s = self._fixed_limit_instance_time_s()
-			current_time_kwargs: dict[str, object] = {
-				"instance_time_mode": InstanceTimeMode.LIMIT,
-				"fixed_instance_time_s": fixed_instance_time_s,
-			}
-			updated_time_kwargs = dict(current_time_kwargs)
-		else:
-			actual_time_kwargs = {
-				"instance_time_mode": InstanceTimeMode.ACTUAL,
-				"task_instance_time_s": task_instance_time_s_map(
-					self.task_instance_time_s
-				),
-			}
-			current_time_kwargs = {
-				**actual_time_kwargs,
-				"precomputed_ttft": self.task_instance_time_s[task.name].ttft,
-				"precomputed_tbt": self.task_instance_time_s[task.name].tbt,
-			}
+		if self.instance_time_mode is not InstanceTimeMode.LIMIT:
 			updated_ttft, updated_tbt = task.compute_ttft_tbt(updated_bandwidth)
 
-		current_nr, current_t, current_instance_time_s = (
-			task.compute_bandwidth_growth_marginal_benefit(
-				task.bandwidth_by_ordered_pool_pair,
-				**current_time_kwargs,
-				apply_slo_t_degradation=True,
-			)
-		)
 		updated_marginal_kwargs = (
 			{
-				**current_time_kwargs,
+				**baseline.time_kwargs,
 				"precomputed_ttft": updated_ttft,
 				"precomputed_tbt": updated_tbt,
 			}
 			if self.instance_time_mode is not InstanceTimeMode.LIMIT
-			else current_time_kwargs
+			else baseline.time_kwargs
 		)
 		updated_nr, updated_t, updated_instance_time_s = (
 			task.compute_bandwidth_growth_marginal_benefit(
@@ -1548,21 +1529,90 @@ class Topology:
 				apply_slo_t_degradation=True,
 			)
 		)
-		current_marginal_benefit = current_nr / current_t
 		updated_marginal_benefit = updated_nr / updated_t
-		effect = (updated_marginal_benefit - current_marginal_benefit) / unit_bandwidth
-		t_reduction_s = current_instance_time_s - updated_instance_time_s
+		effect = (
+			updated_marginal_benefit - baseline.current_marginal_benefit
+		) / unit_bandwidth
+		t_reduction_s = (
+			baseline.current_instance_time_s - updated_instance_time_s
+		)
 		return effect, t_reduction_s
 
-	def _collect_active_stages_in_cluster(
+	def _build_task_stage_marginal_baseline(
+		self,
+		task: InferenceTask,
+		*,
+		fixed_instance_time_s: float | None,
+		peer_instance_time_s: Mapping[str, float] | None,
+	) -> TaskStageMarginalBaseline:
+		"""计算当前 task 可供本轮全部 stage 候选复用的 marginal 基线."""
+		if self.instance_time_mode is InstanceTimeMode.LIMIT:
+			time_kwargs: dict[str, object] = {
+				"instance_time_mode": InstanceTimeMode.LIMIT,
+				"fixed_instance_time_s": fixed_instance_time_s,
+			}
+		else:
+			timing = self.task_instance_time_s[task.name]
+			time_kwargs = {
+				"instance_time_mode": InstanceTimeMode.ACTUAL,
+				"task_instance_time_s": peer_instance_time_s,
+				"precomputed_ttft": timing.ttft,
+				"precomputed_tbt": timing.tbt,
+			}
+		current_nr, current_t, current_instance_time_s = (
+			task.compute_bandwidth_growth_marginal_benefit(
+				task.bandwidth_by_ordered_pool_pair,
+				**time_kwargs,
+				apply_slo_t_degradation=True,
+			)
+		)
+		return TaskStageMarginalBaseline(
+			current_marginal_benefit=current_nr / current_t,
+			current_instance_time_s=current_instance_time_s,
+			time_kwargs=time_kwargs,
+		)
+
+	def _build_cluster_stage_bandwidth_indices(
 		self, cluster: frozenset[tuple[int, int]]
-	) -> set[tuple[str, tuple[str, str]]]:
-		active: set[tuple[str, tuple[str, str]]] = set()
+	) -> tuple[
+		dict[tuple[str, tuple[str, str]], ClusterStageBandwidthInfo],
+		dict[tuple[int, int], set[tuple[str, tuple[str, str]]]],
+	]:
+		"""构建或复用 stage 静态信息及 directed_edge -> stages 反向索引."""
+		cached = self._cluster_stage_bandwidth_indices_cache.get(cluster)
+		if cached is not None:
+			return cached
+
+		infos: dict[
+			tuple[str, tuple[str, str]], ClusterStageBandwidthInfo
+		] = {}
+		stages_by_edge: dict[
+			tuple[int, int], set[tuple[str, tuple[str, str]]]
+		] = {}
 		for task in self.iter_tasks():
 			for pool_od in sorted(task.data_volume_by_ordered_pool_pair):
-				if self._stage_directed_edges_in_cluster(task, pool_od, cluster):
-					active.add((task.name, pool_od))
-		return active
+				edges = self._stage_directed_edges_in_cluster(task, pool_od, cluster)
+				if not edges:
+					continue
+				unit_bandwidth = self._unit_bandwidth_for_frame(edges[0][0])
+				dv_inner = task.data_volume_by_ordered_pool_pair[pool_od]
+				total_dv = sum(float(dv_inner[edge]) for edge in edges)
+				ideal_shares = {
+					edge: unit_bandwidth * float(dv_inner[edge]) / total_dv
+					for edge in edges
+				}
+				stage = (task.name, pool_od)
+				infos[stage] = ClusterStageBandwidthInfo(
+					task=task,
+					edges=edges,
+					unit_bandwidth=unit_bandwidth,
+					ideal_shares=ideal_shares,
+				)
+				for edge in edges:
+					stages_by_edge.setdefault(edge, set()).add(stage)
+		built = (infos, stages_by_edge)
+		self._cluster_stage_bandwidth_indices_cache[cluster] = built
+		return built
 
 	def _stage_directed_edges_with_traffic(
 		self,
@@ -1622,39 +1672,64 @@ class Topology:
 		directed_usage: dict[tuple[int, int], float],
 	) -> None:
 		"""在单个链路批次内按边际效益贪心分配带宽单元."""
-		active_stages = self._collect_active_stages_in_cluster(cluster)
+		stage_infos, stages_by_edge = (
+			self._build_cluster_stage_bandwidth_indices(cluster)
+		)
+		ordered_stages = tuple(sorted(stage_infos))
+		active_stages = set(ordered_stages)
 		bottleneck_names = self._bottleneck_task_names()
+		fixed_instance_time_s = (
+			self._fixed_limit_instance_time_s()
+			if self.instance_time_mode is InstanceTimeMode.LIMIT
+			else None
+		)
 
 		while active_stages:
 			best_stage: tuple[str, tuple[str, str]] | None = None
 			best_shares: dict[tuple[int, int], float] | None = None
 			best_effect = float("-inf")
 			best_t_reduction_s = 0.0
+			peer_instance_time_s = (
+				task_instance_time_s_map(self.task_instance_time_s)
+				if self.instance_time_mode is not InstanceTimeMode.LIMIT
+				else None
+			)
+			task_baselines: dict[str, TaskStageMarginalBaseline] = {}
 
-			for task_name, pool_od in sorted(active_stages):
-				task = self.task_at(task_name)
-				if task is None:
+			for stage in ordered_stages:
+				if stage not in active_stages:
 					continue
-				edges = self._stage_directed_edges_in_cluster(task, pool_od, cluster)
-				if not edges:
-					continue
-				unit_bandwidth = self._unit_bandwidth_for_frame(edges[0][0])
+				task_name, pool_od = stage
+				info = stage_infos[stage]
 				shares = self._compute_capped_stage_unit_shares(
-					task,
+					info.task,
 					pool_od,
-					edges,
-					unit_bandwidth,
+					info.edges,
+					info.unit_bandwidth,
 					directed_usage,
+					ideal_shares=info.ideal_shares,
 				)
 				if shares is None:
 					continue
+				baseline = task_baselines.get(task_name)
+				if baseline is None:
+					baseline = self._build_task_stage_marginal_baseline(
+						info.task,
+						fixed_instance_time_s=fixed_instance_time_s,
+						peer_instance_time_s=peer_instance_time_s,
+					)
+					task_baselines[task_name] = baseline
 				effect, t_reduction_s = self._compute_stage_unit_marginal_effect(
-					task, pool_od, shares, unit_bandwidth
+					info.task,
+					pool_od,
+					shares,
+					info.unit_bandwidth,
+					baseline,
 				)
 				if effect > best_effect:
 					best_effect = effect
 					best_t_reduction_s = t_reduction_s
-					best_stage = (task_name, pool_od)
+					best_stage = stage
 					best_shares = shares
 				elif effect == best_effect == 0.0 and best_stage is not None:
 					if self._zero_effect_stage_beats(
@@ -1665,15 +1740,13 @@ class Topology:
 						bottleneck_names=bottleneck_names,
 					):
 						best_t_reduction_s = t_reduction_s
-						best_stage = (task_name, pool_od)
+						best_stage = stage
 						best_shares = shares
 
 			if best_stage is None or best_shares is None:
 				break
 
-			task = self.task_at(best_stage[0])
-			if task is None:
-				break
+			task = stage_infos[best_stage].task
 			pool_od = best_stage[1]
 			for directed_edge, delta in best_shares.items():
 				directed_from, directed_to = directed_edge
@@ -1698,8 +1771,8 @@ class Topology:
 				   >= self._directed_edge_bandwidth_cap(directed_edge[0]) - BANDWIDTH_EPS
 			]
 			for directed_edge in saturated_edges:
-				active_stages -= self._stages_using_directed_edge_in_cluster(
-					directed_edge, cluster
+				active_stages.difference_update(
+					stages_by_edge.get(directed_edge, ())
 				)
 
 	def preprocess_traffic_links(
