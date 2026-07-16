@@ -552,6 +552,60 @@ class InferenceTask:
 			bandwidth_by_ordered_pool_pair,
 		)
 
+	def compute_ttft_tbt_after_stage_bandwidth_change(
+		self,
+		pool_od: tuple[str, str],
+		bandwidth_by_ordered_pool_pair: Mapping[
+			tuple[str, str], Mapping[tuple[int, int], float]
+		],
+		current_ttft: TTFTComponents,
+		current_tbt: TBTComponents,
+	) -> tuple[TTFTComponents, TBTComponents]:
+		"""仅重算带宽发生变化的 stage latency，并复用其他 stage latency."""
+		stage_latency_s = _stage_latency_s(
+			pool_od,
+			self.data_volume_by_ordered_pool_pair,
+			bandwidth_by_ordered_pool_pair,
+		)
+		if pool_od == (PoolKind.K, PoolKind.P):
+			return (
+				TTFTComponents(kp_s=stage_latency_s, pa_s=current_ttft.pa_s),
+				current_tbt,
+			)
+		if pool_od == (PoolKind.P, PoolKind.A):
+			return (
+				TTFTComponents(kp_s=current_ttft.kp_s, pa_s=stage_latency_s),
+				current_tbt,
+			)
+		if pool_od == (PoolKind.K, PoolKind.A):
+			return (
+				current_ttft,
+				TBTComponents(
+					ka_s=stage_latency_s,
+					af_s=current_tbt.af_s,
+					fa_s=current_tbt.fa_s,
+				),
+			)
+		if pool_od == (PoolKind.A, PoolKind.F):
+			return (
+				current_ttft,
+				TBTComponents(
+					ka_s=current_tbt.ka_s,
+					af_s=stage_latency_s,
+					fa_s=current_tbt.fa_s,
+				),
+			)
+		if pool_od == (PoolKind.F, PoolKind.A):
+			return (
+				current_ttft,
+				TBTComponents(
+					ka_s=current_tbt.ka_s,
+					af_s=current_tbt.af_s,
+					fa_s=stage_latency_s,
+				),
+			)
+		return self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
+
 	def refresh_current_ttft_tbt(
 		self,
 		bandwidth_by_ordered_pool_pair: (

@@ -21,6 +21,7 @@ from typing import Iterator, Mapping, Sequence
 from switch import ConnInfo, DEFAULT_SWITCH_BANDWIDTH, OXC, Switch
 from task import (
 	DEFAULT_FRAME_NODE_MODULUS,
+	DEFAULT_SLO_T_DEGRADATION_FACTOR,
 	InferenceTask,
 	InstanceTimeMode,
 	PoolKind,
@@ -559,10 +560,11 @@ class ClusterStageBandwidthInfo:
 
 @dataclass(frozen=True)
 class TaskStageMarginalBaseline:
-	"""同一轮 stage 候选评估中可由同一 task 的全部 stage 复用的当前指标."""
+	"""cluster 贪心过程中可由同一 task 的全部 stage 复用的当前指标."""
 
-	current_marginal_benefit: float
-	current_instance_time_s: float
+	current_nr: float
+	current_timing: TaskInstanceTiming
+	degrade_current_t: bool
 	time_kwargs: dict[str, object]
 
 
@@ -1493,7 +1495,8 @@ class Topology:
 		shares: Mapping[tuple[int, int], float],
 		unit_bandwidth: float,
 		baseline: TaskStageMarginalBaseline,
-	) -> tuple[float, float]:
+		current_max_instance_time_s: float,
+	) -> tuple[float, float, TaskInstanceTiming]:
 		"""
 		阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
 
@@ -1510,18 +1513,19 @@ class Topology:
 					continue
 				updated_inner[directed_edge] += delta
 
-		if self.instance_time_mode is not InstanceTimeMode.LIMIT:
-			updated_ttft, updated_tbt = task.compute_ttft_tbt(updated_bandwidth)
-
-		updated_marginal_kwargs = (
-			{
-				**baseline.time_kwargs,
-				"precomputed_ttft": updated_ttft,
-				"precomputed_tbt": updated_tbt,
-			}
-			if self.instance_time_mode is not InstanceTimeMode.LIMIT
-			else baseline.time_kwargs
+		updated_ttft, updated_tbt = (
+			task.compute_ttft_tbt_after_stage_bandwidth_change(
+				pool_od,
+				updated_bandwidth,
+				baseline.current_timing.ttft,
+				baseline.current_timing.tbt,
+			)
 		)
+		updated_marginal_kwargs = {
+			**baseline.time_kwargs,
+			"precomputed_ttft": updated_ttft,
+			"precomputed_tbt": updated_tbt,
+		}
 		updated_nr, updated_t, updated_instance_time_s = (
 			task.compute_bandwidth_growth_marginal_benefit(
 				updated_bandwidth,
@@ -1529,14 +1533,26 @@ class Topology:
 				apply_slo_t_degradation=True,
 			)
 		)
+		current_t = current_max_instance_time_s
+		if baseline.degrade_current_t:
+			current_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
+		current_marginal_benefit = baseline.current_nr / current_t
 		updated_marginal_benefit = updated_nr / updated_t
 		effect = (
-			updated_marginal_benefit - baseline.current_marginal_benefit
+			updated_marginal_benefit - current_marginal_benefit
 		) / unit_bandwidth
 		t_reduction_s = (
-			baseline.current_instance_time_s - updated_instance_time_s
+			baseline.current_timing.instance_time_s - updated_instance_time_s
 		)
-		return effect, t_reduction_s
+		return (
+			effect,
+			t_reduction_s,
+			TaskInstanceTiming(
+				instance_time_s=updated_instance_time_s,
+				ttft=updated_ttft,
+				tbt=updated_tbt,
+			),
+		)
 
 	def _build_task_stage_marginal_baseline(
 		self,
@@ -1545,21 +1561,21 @@ class Topology:
 		fixed_instance_time_s: float | None,
 		peer_instance_time_s: Mapping[str, float] | None,
 	) -> TaskStageMarginalBaseline:
-		"""计算当前 task 可供本轮全部 stage 候选复用的 marginal 基线."""
+		"""计算当前 task 可供整个 cluster 贪心过程复用的 marginal 基线."""
+		timing = self.task_instance_time_s[task.name]
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			time_kwargs: dict[str, object] = {
 				"instance_time_mode": InstanceTimeMode.LIMIT,
 				"fixed_instance_time_s": fixed_instance_time_s,
 			}
 		else:
-			timing = self.task_instance_time_s[task.name]
 			time_kwargs = {
 				"instance_time_mode": InstanceTimeMode.ACTUAL,
 				"task_instance_time_s": peer_instance_time_s,
 				"precomputed_ttft": timing.ttft,
 				"precomputed_tbt": timing.tbt,
 			}
-		current_nr, current_t, current_instance_time_s = (
+		current_nr, _, _ = (
 			task.compute_bandwidth_growth_marginal_benefit(
 				task.bandwidth_by_ordered_pool_pair,
 				**time_kwargs,
@@ -1567,8 +1583,12 @@ class Topology:
 			)
 		)
 		return TaskStageMarginalBaseline(
-			current_marginal_benefit=current_nr / current_t,
-			current_instance_time_s=current_instance_time_s,
+			current_nr=current_nr,
+			current_timing=timing,
+			degrade_current_t=(
+				self.instance_time_mode is not InstanceTimeMode.LIMIT
+				and not task._satisfies_slo_limits(timing.ttft, timing.tbt)
+			),
 			time_kwargs=time_kwargs,
 		)
 
@@ -1683,18 +1703,25 @@ class Topology:
 			if self.instance_time_mode is InstanceTimeMode.LIMIT
 			else None
 		)
+		peer_instance_time_s = (
+			task_instance_time_s_map(self.task_instance_time_s)
+			if self.instance_time_mode is not InstanceTimeMode.LIMIT
+			else None
+		)
+		task_baselines: dict[str, TaskStageMarginalBaseline] = {}
 
 		while active_stages:
 			best_stage: tuple[str, tuple[str, str]] | None = None
 			best_shares: dict[tuple[int, int], float] | None = None
+			best_updated_timing: TaskInstanceTiming | None = None
 			best_effect = float("-inf")
 			best_t_reduction_s = 0.0
-			peer_instance_time_s = (
-				task_instance_time_s_map(self.task_instance_time_s)
-				if self.instance_time_mode is not InstanceTimeMode.LIMIT
-				else None
-			)
-			task_baselines: dict[str, TaskStageMarginalBaseline] = {}
+			if fixed_instance_time_s is not None:
+				current_max_instance_time_s = fixed_instance_time_s
+			elif peer_instance_time_s:
+				current_max_instance_time_s = max(peer_instance_time_s.values())
+			else:
+				raise RuntimeError("ACTUAL mode requires task instance times")
 
 			for stage in ordered_stages:
 				if stage not in active_stages:
@@ -1719,18 +1746,22 @@ class Topology:
 						peer_instance_time_s=peer_instance_time_s,
 					)
 					task_baselines[task_name] = baseline
-				effect, t_reduction_s = self._compute_stage_unit_marginal_effect(
-					info.task,
-					pool_od,
-					shares,
-					info.unit_bandwidth,
-					baseline,
+				effect, t_reduction_s, updated_timing = (
+					self._compute_stage_unit_marginal_effect(
+						info.task,
+						pool_od,
+						shares,
+						info.unit_bandwidth,
+						baseline,
+						current_max_instance_time_s,
+					)
 				)
 				if effect > best_effect:
 					best_effect = effect
 					best_t_reduction_s = t_reduction_s
 					best_stage = stage
 					best_shares = shares
+					best_updated_timing = updated_timing
 				elif effect == best_effect == 0.0 and best_stage is not None:
 					if self._zero_effect_stage_beats(
 						task_name,
@@ -1742,8 +1773,13 @@ class Topology:
 						best_t_reduction_s = t_reduction_s
 						best_stage = stage
 						best_shares = shares
+						best_updated_timing = updated_timing
 
-			if best_stage is None or best_shares is None:
+			if (
+				best_stage is None
+				or best_shares is None
+				or best_updated_timing is None
+			):
 				break
 
 			task = stage_infos[best_stage].task
@@ -1761,7 +1797,12 @@ class Topology:
 				directed_usage[directed_edge] = (
 					directed_usage.get(directed_edge, 0.0) + delta
 				)
-			self._update_task_instance_time(task.name)
+			task.current_ttft = best_updated_timing.ttft
+			task.current_tbt = best_updated_timing.tbt
+			self.task_instance_time_s[task.name] = best_updated_timing
+			task_baselines.pop(task.name, None)
+			if peer_instance_time_s is not None:
+				peer_instance_time_s[task.name] = best_updated_timing.instance_time_s
 			# bottleneck_names = self._bottleneck_task_names()
 
 			saturated_edges = [
