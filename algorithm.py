@@ -569,6 +569,20 @@ class TaskStageMarginalBaseline:
 
 
 @dataclass(frozen=True)
+class StageCandidateEvaluation:
+	"""可跨 cluster 内贪心轮次复用的 stage 候选计算结果."""
+
+	share_scale: float
+	baseline_timing: TaskInstanceTiming
+	current_max_instance_time_s: float
+	peer_max_instance_time_s: float
+	effect: float
+	t_reduction_s: float
+	updated_instance_time_s: float
+	updated_stage_latency_s: float
+
+
+@dataclass(frozen=True)
 class TaskTpsDetail:
 	"""单任务有效 TPS 计算明细."""
 
@@ -1438,7 +1452,7 @@ class Topology:
 		directed_usage: Mapping[tuple[int, int], float],
 		*,
 		ideal_shares: Mapping[tuple[int, int], float] | None = None,
-	) -> dict[tuple[int, int], float] | None:
+	) -> tuple[Mapping[tuple[int, int], float], float] | None:
 		"""
 		按 data_volume 比例将 unit_bandwidth 分摊到多条有向边,并受各边剩余容量约束.
 
@@ -1473,8 +1487,8 @@ class Topology:
 			scale = min(scale, remaining / ideal_share)
 		if scale <= BANDWIDTH_EPS:
 			return None
-		shares = {edge: ideal_shares[edge] * scale for edge in edges}
-		for edge, share in shares.items():
+		for edge in edges:
+			share = ideal_shares[edge] * scale
 			if share <= BANDWIDTH_EPS:
 				raise ValueError(
 					f"bandwidth share for directed edge {edge} is below "
@@ -1483,7 +1497,7 @@ class Topology:
 					f"ideal={ideal_shares[edge]:.6g}, "
 					f"scale={scale:.6g}"
 				)
-		return shares
+		return ideal_shares, scale
 
 	@staticmethod
 	def _zero_effect_stage_beats(
@@ -1507,30 +1521,38 @@ class Topology:
 		self,
 		task: InferenceTask,
 		pool_od: tuple[str, str],
-		shares: Mapping[tuple[int, int], float],
+		ideal_shares: Mapping[tuple[int, int], float],
+		share_scale: float,
 		unit_bandwidth: float,
 		baseline: TaskStageMarginalBaseline,
 		unchanged_stage_latency_s: float,
 		current_max_instance_time_s: float,
 		peer_max_instance_time_s: float,
-	) -> tuple[float, float, TaskInstanceTiming]:
+	) -> tuple[float, float, float, float]:
 		"""
 		阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
 
 		分母仍为完整带宽单元;t_reduction_s 为本任务 instance_time 的缩短秒数.
 		peer 的 t 取自 Topology.task_instance_time_s;本 task 的 t 由 bandwidth 现场计算.
 		"""
-		updated_ttft, updated_tbt = (
-			task.compute_ttft_tbt_after_stage_bandwidth_change(
+		updated_stage_latency_s = (
+			task.compute_stage_latency_after_bandwidth_change(
 				pool_od,
-				shares,
+				ideal_shares,
+				share_scale,
 				unchanged_stage_latency_s,
-				baseline.current_timing.ttft,
-				baseline.current_timing.tbt,
 			)
 		)
-		updated_nr = task.compute_slo_adjusted_tokens(updated_ttft, updated_tbt)
-		updated_instance_time_s = task.instance_time_s(updated_ttft, updated_tbt)
+		(
+			updated_nr,
+			updated_instance_time_s,
+			updated_satisfies_limits,
+		) = task.compute_metrics_after_stage_latency_change(
+			pool_od,
+			updated_stage_latency_s,
+			baseline.current_timing.ttft,
+			baseline.current_timing.tbt,
+		)
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			updated_t = current_max_instance_time_s
 		else:
@@ -1538,7 +1560,7 @@ class Topology:
 				updated_instance_time_s,
 				peer_max_instance_time_s,
 			)
-			if not task._satisfies_slo_limits(updated_ttft, updated_tbt):
+			if not updated_satisfies_limits:
 				updated_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 		current_t = current_max_instance_time_s
 		if baseline.degrade_current_t:
@@ -1554,11 +1576,8 @@ class Topology:
 		return (
 			effect,
 			t_reduction_s,
-			TaskInstanceTiming(
-				instance_time_s=updated_instance_time_s,
-				ttft=updated_ttft,
-				tbt=updated_tbt,
-			),
+			updated_instance_time_s,
+			updated_stage_latency_s,
 		)
 
 	def _build_task_stage_marginal_baseline(
@@ -1652,16 +1671,18 @@ class Topology:
 				if not edges:
 					continue
 				unit_bandwidth = self._unit_bandwidth_for_frame(edges[0][0])
-				shares = self._compute_capped_stage_unit_shares(
+				share_plan = self._compute_capped_stage_unit_shares(
 					task,
 					pool_od,
 					edges,
 					unit_bandwidth,
 					directed_usage,
 				)
-				if shares is None:
+				if share_plan is None:
 					continue
-				for directed_edge, delta in shares.items():
+				ideal_shares, share_scale = share_plan
+				for directed_edge, ideal_share in ideal_shares.items():
+					delta = ideal_share * share_scale
 					directed_from, directed_to = directed_edge
 					self._apply_directed_stage_bandwidth(
 						task,
@@ -1684,8 +1705,7 @@ class Topology:
 		stage_infos, stages_by_edge = (
 			self._build_cluster_stage_bandwidth_indices(cluster)
 		)
-		ordered_stages = tuple(sorted(stage_infos))
-		active_stages = set(ordered_stages)
+		active_ordered_stages = sorted(stage_infos)
 		bottleneck_names = self._bottleneck_task_names()
 		fixed_instance_time_s = (
 			self._fixed_limit_instance_time_s()
@@ -1701,11 +1721,14 @@ class Topology:
 		unchanged_stage_latency_s: dict[
 			tuple[str, tuple[str, str]], float
 		] = {}
+		candidate_evaluations: dict[
+			tuple[str, tuple[str, str]], StageCandidateEvaluation
+		] = {}
+		dirty_share_stages = set(active_ordered_stages)
 
-		while active_stages:
+		while active_ordered_stages:
 			best_stage: tuple[str, tuple[str, str]] | None = None
-			best_shares: dict[tuple[int, int], float] | None = None
-			best_updated_timing: TaskInstanceTiming | None = None
+			best_evaluation: StageCandidateEvaluation | None = None
 			best_effect = float("-inf")
 			best_t_reduction_s = 0.0
 			if fixed_instance_time_s is not None:
@@ -1728,21 +1751,25 @@ class Topology:
 			else:
 				raise RuntimeError("ACTUAL mode requires task instance times")
 
-			for stage in ordered_stages:
-				if stage not in active_stages:
-					continue
+			for stage in active_ordered_stages:
 				task_name, pool_od = stage
 				info = stage_infos[stage]
-				shares = self._compute_capped_stage_unit_shares(
-					info.task,
-					pool_od,
-					info.edges,
-					info.unit_bandwidth,
-					directed_usage,
-					ideal_shares=info.ideal_shares,
-				)
-				if shares is None:
-					continue
+				evaluation = candidate_evaluations.get(stage)
+				if evaluation is None or stage in dirty_share_stages:
+					share_plan = self._compute_capped_stage_unit_shares(
+						info.task,
+						pool_od,
+						info.edges,
+						info.unit_bandwidth,
+						directed_usage,
+						ideal_shares=info.ideal_shares,
+					)
+					if share_plan is None:
+						candidate_evaluations.pop(stage, None)
+						continue
+					_, share_scale = share_plan
+				else:
+					share_scale = evaluation.share_scale
 				baseline = task_baselines.get(task_name)
 				if baseline is None:
 					baseline = self._build_task_stage_marginal_baseline(
@@ -1761,24 +1788,52 @@ class Topology:
 					if task_name == max_instance_time_task_name
 					else current_max_instance_time_s
 				)
-				effect, t_reduction_s, updated_timing = (
-					self._compute_stage_unit_marginal_effect(
-						info.task,
-						pool_od,
-						shares,
-						info.unit_bandwidth,
-						baseline,
-						unchanged_stage_latency_s[stage],
-						current_max_instance_time_s,
-						peer_max_instance_time_s,
+				if (
+					evaluation is None
+					or evaluation.share_scale != share_scale
+					or evaluation.baseline_timing != baseline.current_timing
+					or evaluation.current_max_instance_time_s
+					   != current_max_instance_time_s
+					or evaluation.peer_max_instance_time_s
+					   != peer_max_instance_time_s
+				):
+					(
+						effect,
+						t_reduction_s,
+						updated_instance_time_s,
+						updated_stage_latency_s,
+					) = (
+						self._compute_stage_unit_marginal_effect(
+							info.task,
+							pool_od,
+							info.ideal_shares,
+							share_scale,
+							info.unit_bandwidth,
+							baseline,
+							unchanged_stage_latency_s[stage],
+							current_max_instance_time_s,
+							peer_max_instance_time_s,
+						)
 					)
-				)
+					evaluation = StageCandidateEvaluation(
+						share_scale=share_scale,
+						baseline_timing=baseline.current_timing,
+						current_max_instance_time_s=current_max_instance_time_s,
+						peer_max_instance_time_s=peer_max_instance_time_s,
+						effect=effect,
+						t_reduction_s=t_reduction_s,
+						updated_instance_time_s=updated_instance_time_s,
+						updated_stage_latency_s=updated_stage_latency_s,
+					)
+					candidate_evaluations[stage] = evaluation
+				else:
+					effect = evaluation.effect
+					t_reduction_s = evaluation.t_reduction_s
 				if effect > best_effect:
 					best_effect = effect
 					best_t_reduction_s = t_reduction_s
 					best_stage = stage
-					best_shares = shares
-					best_updated_timing = updated_timing
+					best_evaluation = evaluation
 				elif effect == best_effect == 0.0 and best_stage is not None:
 					if self._zero_effect_stage_beats(
 						task_name,
@@ -1789,19 +1844,29 @@ class Topology:
 					):
 						best_t_reduction_s = t_reduction_s
 						best_stage = stage
-						best_shares = shares
-						best_updated_timing = updated_timing
+						best_evaluation = evaluation
 
-			if (
-				best_stage is None
-				or best_shares is None
-				or best_updated_timing is None
-			):
+			if best_stage is None or best_evaluation is None:
 				break
 
-			task = stage_infos[best_stage].task
+			best_info = stage_infos[best_stage]
+			task = best_info.task
 			pool_od = best_stage[1]
-			for directed_edge, delta in best_shares.items():
+			updated_ttft, updated_tbt = (
+				task.ttft_tbt_after_stage_latency_change(
+					pool_od,
+					best_evaluation.updated_stage_latency_s,
+					task_baselines[task.name].current_timing.ttft,
+					task_baselines[task.name].current_timing.tbt,
+				)
+			)
+			best_updated_timing = TaskInstanceTiming(
+				instance_time_s=best_evaluation.updated_instance_time_s,
+				ttft=updated_ttft,
+				tbt=updated_tbt,
+			)
+			for directed_edge, ideal_share in best_info.ideal_shares.items():
+				delta = ideal_share * best_evaluation.share_scale
 				directed_from, directed_to = directed_edge
 				self._apply_directed_stage_bandwidth(
 					task,
@@ -1814,6 +1879,11 @@ class Topology:
 				directed_usage[directed_edge] = (
 					directed_usage.get(directed_edge, 0.0) + delta
 				)
+			dirty_share_stages = set()
+			for directed_edge in best_info.edges:
+				dirty_share_stages.update(
+					stages_by_edge.get(directed_edge, ())
+				)
 			task.current_ttft = best_updated_timing.ttft
 			task.current_tbt = best_updated_timing.tbt
 			self.task_instance_time_s[task.name] = best_updated_timing
@@ -1824,14 +1894,21 @@ class Topology:
 
 			saturated_edges = [
 				directed_edge
-				for directed_edge in best_shares
+				for directed_edge in best_info.edges
 				if directed_usage[directed_edge]
 				   >= self._directed_edge_bandwidth_cap(directed_edge[0]) - BANDWIDTH_EPS
 			]
+			deactivated_stages: set[tuple[str, tuple[str, str]]] = set()
 			for directed_edge in saturated_edges:
-				active_stages.difference_update(
-					stages_by_edge.get(directed_edge, ())
-				)
+				deactivated_stages.update(stages_by_edge.get(directed_edge, ()))
+			if deactivated_stages:
+				active_ordered_stages = [
+					stage
+					for stage in active_ordered_stages
+					if stage not in deactivated_stages
+				]
+				for stage in deactivated_stages:
+					candidate_evaluations.pop(stage, None)
 
 	def preprocess_traffic_links(
 		self,

@@ -304,21 +304,22 @@ def _stage_latency_after_bandwidth_deltas_s(
 	pool_od: tuple[str, str],
 	data_volume: Mapping[tuple[str, str], Mapping[tuple[int, int], float]],
 	bandwidth: Mapping[tuple[str, str], Mapping[tuple[int, int], float]],
-	bandwidth_deltas: Mapping[tuple[int, int], float],
+	ideal_bandwidth_shares: Mapping[tuple[int, int], float],
+	share_scale: float,
 	unchanged_latency_s: float,
 ) -> float:
 	"""基于未变化边最大值，仅计算增量边生效后的 stage latency."""
 	dv_inner = data_volume.get(pool_od, {})
 	bw_inner = bandwidth.get(pool_od, {})
 	best = unchanged_latency_s
-	for frame_pair, delta in bandwidth_deltas.items():
+	for frame_pair, ideal_share in ideal_bandwidth_shares.items():
 		dv = dv_inner.get(frame_pair, 0.0)
 		dv_f = float(dv)
 		if dv_f <= 0.0:
 			continue
 		bw_f = float(bw_inner.get(frame_pair, 0.0))
 		if frame_pair in bw_inner:
-			bw_f += float(delta)
+			bw_f += float(ideal_share) * share_scale
 		if bw_f <= 0.0:
 			return float("inf")
 		best = max(best, dv_f / bw_f)
@@ -601,19 +602,51 @@ class InferenceTask:
 	def compute_ttft_tbt_after_stage_bandwidth_change(
 		self,
 		pool_od: tuple[str, str],
-		bandwidth_deltas: Mapping[tuple[int, int], float],
+		ideal_bandwidth_shares: Mapping[tuple[int, int], float],
+		share_scale: float,
 		unchanged_latency_s: float,
 		current_ttft: TTFTComponents,
 		current_tbt: TBTComponents,
 	) -> tuple[TTFTComponents, TBTComponents]:
 		"""仅重算带宽发生变化的 stage latency，并复用其他 stage latency."""
-		stage_latency_s = _stage_latency_after_bandwidth_deltas_s(
+		stage_latency_s = self.compute_stage_latency_after_bandwidth_change(
+			pool_od,
+			ideal_bandwidth_shares,
+			share_scale,
+			unchanged_latency_s,
+		)
+		return self.ttft_tbt_after_stage_latency_change(
+			pool_od,
+			stage_latency_s,
+			current_ttft,
+			current_tbt,
+		)
+
+	def compute_stage_latency_after_bandwidth_change(
+		self,
+		pool_od: tuple[str, str],
+		ideal_bandwidth_shares: Mapping[tuple[int, int], float],
+		share_scale: float,
+		unchanged_latency_s: float,
+	) -> float:
+		"""计算增量带宽生效后的单个 stage latency，不创建 TTFT/TBT 对象."""
+		return _stage_latency_after_bandwidth_deltas_s(
 			pool_od,
 			self.data_volume_by_ordered_pool_pair,
 			self.bandwidth_by_ordered_pool_pair,
-			bandwidth_deltas,
+			ideal_bandwidth_shares,
+			share_scale,
 			unchanged_latency_s,
 		)
+
+	@staticmethod
+	def ttft_tbt_after_stage_latency_change(
+		pool_od: tuple[str, str],
+		stage_latency_s: float,
+		current_ttft: TTFTComponents,
+		current_tbt: TBTComponents,
+	) -> tuple[TTFTComponents, TBTComponents]:
+		"""用单个 stage latency 构造更新后的 TTFT/TBT 分量."""
 		if pool_od == (PoolKind.K, PoolKind.P):
 			return (
 				TTFTComponents(kp_s=stage_latency_s, pa_s=current_ttft.pa_s),
@@ -653,6 +686,31 @@ class InferenceTask:
 			)
 		return current_ttft, current_tbt
 
+	def compute_metrics_after_stage_latency_change(
+		self,
+		pool_od: tuple[str, str],
+		stage_latency_s: float,
+		current_ttft: TTFTComponents,
+		current_tbt: TBTComponents,
+	) -> tuple[float, float, bool]:
+		"""不创建分量对象，返回更新后的 (Nr, instance_time, 是否满足 SLO)."""
+		ttft_s = current_ttft.total_s()
+		tbt_s = current_tbt.total_s(self.model_layers)
+		if pool_od == (PoolKind.K, PoolKind.P):
+			ttft_s = stage_latency_s + current_ttft.pa_s
+		elif pool_od == (PoolKind.P, PoolKind.A):
+			ttft_s = current_ttft.kp_s + stage_latency_s
+		elif pool_od == (PoolKind.K, PoolKind.A):
+			tbt_s = stage_latency_s + current_tbt.fa_s * self.model_layers
+		elif pool_od == (PoolKind.F, PoolKind.A):
+			tbt_s = current_tbt.ka_s + stage_latency_s * self.model_layers
+		nr = self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
+		if self.output_tokens is None:
+			raise ValueError("output_tokens must be set")
+		instance_time_s = tbt_s * (self.output_tokens - 1) + ttft_s
+		satisfies_limits = self._satisfies_slo_seconds(ttft_s, tbt_s)
+		return nr, instance_time_s, satisfies_limits
+
 	def refresh_current_ttft_tbt(
 		self,
 		bandwidth_by_ordered_pool_pair: (
@@ -687,10 +745,15 @@ class InferenceTask:
 
 	def _satisfies_slo_limits(self, ttft: TTFTComponents, tbt: TBTComponents) -> bool:
 		"""本用例 ttft/tbt 是否同时满足 TTFT/TBT 门限."""
+		return self._satisfies_slo_seconds(
+			ttft.total_s(),
+			tbt.total_s(self.model_layers),
+		)
+
+	def _satisfies_slo_seconds(self, ttft_s: float, tbt_s: float) -> bool:
+		"""给定 TTFT/TBT 秒数时判断是否满足 SLO."""
 		if self.ttft_limit_s is None or self.tbt_limit_s is None:
 			raise ValueError("ttft_limit_s and tbt_limit_s must be set")
-		ttft_s = ttft.total_s()
-		tbt_s = tbt.total_s(self.model_layers)
 		return (
 			math.isfinite(ttft_s)
 			and math.isfinite(tbt_s)
@@ -704,13 +767,20 @@ class InferenceTask:
 		tbt: TBTComponents,
 	) -> float:
 		"""计算理论有效 TPS 的分子 Nr，不涉及全局 instance time."""
+		ttft_s = ttft.total_s()
+		tbt_s = tbt.total_s(self.model_layers)
+		return self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
+
+	def compute_slo_adjusted_tokens_from_seconds(
+		self,
+		ttft_s: float,
+		tbt_s: float,
+	) -> float:
+		"""由 TTFT/TBT 秒数计算理论有效 TPS 分子 Nr."""
 		if self.ttft_limit_s is None or self.tbt_limit_s is None:
 			raise ValueError("ttft_limit_s and tbt_limit_s must be set")
 		if self.output_tokens is None or self.batch_size is None:
 			raise ValueError("output_tokens and batch_size must be set")
-
-		ttft_s = ttft.total_s()
-		tbt_s = tbt.total_s(self.model_layers)
 		if tbt_s <= 0.0:
 			raise ValueError(f"TBT must be positive, got {tbt_s}")
 		sigmoid_ttft = (
