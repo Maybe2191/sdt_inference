@@ -554,6 +554,7 @@ class ClusterStageBandwidthInfo:
 
 	task: InferenceTask
 	edges: tuple[tuple[int, int], ...]
+	edge_set: frozenset[tuple[int, int]]
 	unit_bandwidth: float
 	ideal_shares: dict[tuple[int, int], float]
 
@@ -565,7 +566,6 @@ class TaskStageMarginalBaseline:
 	current_nr: float
 	current_timing: TaskInstanceTiming
 	degrade_current_t: bool
-	time_kwargs: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -1510,7 +1510,9 @@ class Topology:
 		shares: Mapping[tuple[int, int], float],
 		unit_bandwidth: float,
 		baseline: TaskStageMarginalBaseline,
+		unchanged_stage_latency_s: float,
 		current_max_instance_time_s: float,
+		peer_max_instance_time_s: float,
 	) -> tuple[float, float, TaskInstanceTiming]:
 		"""
 		阶段按 capped 份额增加带宽后的 (单位边际效益, 本实例时间缩短量).
@@ -1518,36 +1520,26 @@ class Topology:
 		分母仍为完整带宽单元;t_reduction_s 为本任务 instance_time 的缩短秒数.
 		peer 的 t 取自 Topology.task_instance_time_s;本 task 的 t 由 bandwidth 现场计算.
 		"""
-		updated_bandwidth = dict(task.bandwidth_by_ordered_pool_pair)
-		source_inner = task.bandwidth_by_ordered_pool_pair.get(pool_od)
-		if source_inner is not None:
-			updated_inner = dict(source_inner)
-			updated_bandwidth[pool_od] = updated_inner
-			for directed_edge, delta in shares.items():
-				if delta == 0.0 or directed_edge not in updated_inner:
-					continue
-				updated_inner[directed_edge] += delta
-
 		updated_ttft, updated_tbt = (
 			task.compute_ttft_tbt_after_stage_bandwidth_change(
 				pool_od,
-				updated_bandwidth,
+				shares,
+				unchanged_stage_latency_s,
 				baseline.current_timing.ttft,
 				baseline.current_timing.tbt,
 			)
 		)
-		updated_marginal_kwargs = {
-			**baseline.time_kwargs,
-			"precomputed_ttft": updated_ttft,
-			"precomputed_tbt": updated_tbt,
-		}
-		updated_nr, updated_t, updated_instance_time_s = (
-			task.compute_bandwidth_growth_marginal_benefit(
-				updated_bandwidth,
-				**updated_marginal_kwargs,
-				apply_slo_t_degradation=True,
+		updated_nr = task.compute_slo_adjusted_tokens(updated_ttft, updated_tbt)
+		updated_instance_time_s = task.instance_time_s(updated_ttft, updated_tbt)
+		if self.instance_time_mode is InstanceTimeMode.LIMIT:
+			updated_t = current_max_instance_time_s
+		else:
+			updated_t = max(
+				updated_instance_time_s,
+				peer_max_instance_time_s,
 			)
-		)
+			if not task._satisfies_slo_limits(updated_ttft, updated_tbt):
+				updated_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 		current_t = current_max_instance_time_s
 		if baseline.degrade_current_t:
 			current_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
@@ -1572,30 +1564,12 @@ class Topology:
 	def _build_task_stage_marginal_baseline(
 		self,
 		task: InferenceTask,
-		*,
-		fixed_instance_time_s: float | None,
-		peer_instance_time_s: Mapping[str, float] | None,
 	) -> TaskStageMarginalBaseline:
 		"""计算当前 task 可供整个 cluster 贪心过程复用的 marginal 基线."""
 		timing = self.task_instance_time_s[task.name]
-		if self.instance_time_mode is InstanceTimeMode.LIMIT:
-			time_kwargs: dict[str, object] = {
-				"instance_time_mode": InstanceTimeMode.LIMIT,
-				"fixed_instance_time_s": fixed_instance_time_s,
-			}
-		else:
-			time_kwargs = {
-				"instance_time_mode": InstanceTimeMode.ACTUAL,
-				"task_instance_time_s": peer_instance_time_s,
-				"precomputed_ttft": timing.ttft,
-				"precomputed_tbt": timing.tbt,
-			}
-		current_nr, _, _ = (
-			task.compute_bandwidth_growth_marginal_benefit(
-				task.bandwidth_by_ordered_pool_pair,
-				**time_kwargs,
-				apply_slo_t_degradation=True,
-			)
+		current_nr = task.compute_slo_adjusted_tokens(
+			timing.ttft,
+			timing.tbt,
 		)
 		return TaskStageMarginalBaseline(
 			current_nr=current_nr,
@@ -1604,7 +1578,6 @@ class Topology:
 				self.instance_time_mode is not InstanceTimeMode.LIMIT
 				and not task._satisfies_slo_limits(timing.ttft, timing.tbt)
 			),
-			time_kwargs=time_kwargs,
 		)
 
 	def _build_cluster_stage_bandwidth_indices(
@@ -1640,6 +1613,7 @@ class Topology:
 				infos[stage] = ClusterStageBandwidthInfo(
 					task=task,
 					edges=edges,
+					edge_set=frozenset(edges),
 					unit_bandwidth=unit_bandwidth,
 					ideal_shares=ideal_shares,
 				)
@@ -1724,6 +1698,9 @@ class Topology:
 			else None
 		)
 		task_baselines: dict[str, TaskStageMarginalBaseline] = {}
+		unchanged_stage_latency_s: dict[
+			tuple[str, tuple[str, str]], float
+		] = {}
 
 		while active_stages:
 			best_stage: tuple[str, tuple[str, str]] | None = None
@@ -1733,8 +1710,21 @@ class Topology:
 			best_t_reduction_s = 0.0
 			if fixed_instance_time_s is not None:
 				current_max_instance_time_s = fixed_instance_time_s
+				max_instance_time_task_name: str | None = None
+				second_max_instance_time_s = 0.0
 			elif peer_instance_time_s:
-				current_max_instance_time_s = max(peer_instance_time_s.values())
+				max_instance_time_task_name, current_max_instance_time_s = max(
+					peer_instance_time_s.items(),
+					key=lambda item: item[1],
+				)
+				second_max_instance_time_s = max(
+					(
+						instance_time_s
+						for task_name, instance_time_s in peer_instance_time_s.items()
+						if task_name != max_instance_time_task_name
+					),
+					default=0.0,
+				)
 			else:
 				raise RuntimeError("ACTUAL mode requires task instance times")
 
@@ -1756,11 +1746,21 @@ class Topology:
 				baseline = task_baselines.get(task_name)
 				if baseline is None:
 					baseline = self._build_task_stage_marginal_baseline(
-						info.task,
-						fixed_instance_time_s=fixed_instance_time_s,
-						peer_instance_time_s=peer_instance_time_s,
+						info.task
 					)
 					task_baselines[task_name] = baseline
+				if stage not in unchanged_stage_latency_s:
+					unchanged_stage_latency_s[stage] = (
+						info.task.compute_stage_latency_excluding_edges(
+							pool_od,
+							info.edge_set,
+						)
+					)
+				peer_max_instance_time_s = (
+					second_max_instance_time_s
+					if task_name == max_instance_time_task_name
+					else current_max_instance_time_s
+				)
 				effect, t_reduction_s, updated_timing = (
 					self._compute_stage_unit_marginal_effect(
 						info.task,
@@ -1768,7 +1768,9 @@ class Topology:
 						shares,
 						info.unit_bandwidth,
 						baseline,
+						unchanged_stage_latency_s[stage],
 						current_max_instance_time_s,
+						peer_max_instance_time_s,
 					)
 				)
 				if effect > best_effect:

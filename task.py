@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Iterable, Mapping, Sequence
+from typing import Collection, Iterable, Mapping, Sequence
 
 # sigmoid 标定:y = 1/ln((1-a)/a),默认 a=0.1
 DEFAULT_LOGIT_A: float = 0.1
@@ -300,6 +300,31 @@ def _stage_latency_s(
 	return best if has_flow else 0.0
 
 
+def _stage_latency_after_bandwidth_deltas_s(
+	pool_od: tuple[str, str],
+	data_volume: Mapping[tuple[str, str], Mapping[tuple[int, int], float]],
+	bandwidth: Mapping[tuple[str, str], Mapping[tuple[int, int], float]],
+	bandwidth_deltas: Mapping[tuple[int, int], float],
+	unchanged_latency_s: float,
+) -> float:
+	"""基于未变化边最大值，仅计算增量边生效后的 stage latency."""
+	dv_inner = data_volume.get(pool_od, {})
+	bw_inner = bandwidth.get(pool_od, {})
+	best = unchanged_latency_s
+	for frame_pair, delta in bandwidth_deltas.items():
+		dv = dv_inner.get(frame_pair, 0.0)
+		dv_f = float(dv)
+		if dv_f <= 0.0:
+			continue
+		bw_f = float(bw_inner.get(frame_pair, 0.0))
+		if frame_pair in bw_inner:
+			bw_f += float(delta)
+		if bw_f <= 0.0:
+			return float("inf")
+		best = max(best, dv_f / bw_f)
+	return best
+
+
 def compute_ttft_tbt_from_bandwidth(
 	data_volume_by_ordered_pool_pair: Mapping[
 		tuple[str, str], Mapping[tuple[int, int], float]
@@ -552,20 +577,42 @@ class InferenceTask:
 			bandwidth_by_ordered_pool_pair,
 		)
 
+	def compute_stage_latency_excluding_edges(
+		self,
+		pool_od: tuple[str, str],
+		excluded_edges: Collection[tuple[int, int]],
+	) -> float:
+		"""计算 stage 中排除指定边后的最大 latency."""
+		dv_inner = self.data_volume_by_ordered_pool_pair.get(pool_od, {})
+		bw_inner = self.bandwidth_by_ordered_pool_pair.get(pool_od, {})
+		best = 0.0
+		for frame_pair, dv in dv_inner.items():
+			if frame_pair in excluded_edges:
+				continue
+			dv_f = float(dv)
+			if dv_f <= 0.0:
+				continue
+			bw_f = float(bw_inner.get(frame_pair, 0.0))
+			if bw_f <= 0.0:
+				return float("inf")
+			best = max(best, dv_f / bw_f)
+		return best
+
 	def compute_ttft_tbt_after_stage_bandwidth_change(
 		self,
 		pool_od: tuple[str, str],
-		bandwidth_by_ordered_pool_pair: Mapping[
-			tuple[str, str], Mapping[tuple[int, int], float]
-		],
+		bandwidth_deltas: Mapping[tuple[int, int], float],
+		unchanged_latency_s: float,
 		current_ttft: TTFTComponents,
 		current_tbt: TBTComponents,
 	) -> tuple[TTFTComponents, TBTComponents]:
 		"""仅重算带宽发生变化的 stage latency，并复用其他 stage latency."""
-		stage_latency_s = _stage_latency_s(
+		stage_latency_s = _stage_latency_after_bandwidth_deltas_s(
 			pool_od,
 			self.data_volume_by_ordered_pool_pair,
-			bandwidth_by_ordered_pool_pair,
+			self.bandwidth_by_ordered_pool_pair,
+			bandwidth_deltas,
+			unchanged_latency_s,
 		)
 		if pool_od == (PoolKind.K, PoolKind.P):
 			return (
@@ -604,7 +651,7 @@ class InferenceTask:
 					fa_s=stage_latency_s,
 				),
 			)
-		return self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
+		return current_ttft, current_tbt
 
 	def refresh_current_ttft_tbt(
 		self,
