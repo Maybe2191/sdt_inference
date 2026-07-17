@@ -14,9 +14,8 @@ F = TypeVar("F", bound=Callable[..., Any])
 # (Topology 方法名, 报告中的展示名)
 TOPOLOGY_HOT_SECTIONS: tuple[tuple[str, str], ...] = (
 	("can_connect_link_cluster", "can_connect_link_cluster"),
+	("_compute_stage_candidate_local_result", "compute_stage_candidate_local_result"),
 	("_compute_stage_unit_marginal_effect", "compute_stage_unit_marginal_effect"),
-	("_compute_link_theoretical_effective_tps", "link_theoretical_effective_tps"),
-	("_marginal_benefit_time_kwargs", "marginal_benefit_time_kwargs"),
 	("_preprocess_cluster_bandwidth_units", "preprocess_cluster_bandwidth_units"),
 	("_restore_task_state", "restore_task_state"),
 	("_simulate_cluster_bandwidth_allocation", "simulate_cluster_bandwidth_allocation"),

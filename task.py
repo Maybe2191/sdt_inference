@@ -1051,6 +1051,32 @@ class InferenceTask:
 			shares={pool_od: delta},
 		)
 
+	def apply_directed_stage_bandwidth_shares(
+		self,
+		pool_od: tuple[str, str],
+		edge_deltas: Mapping[tuple[int, int], float],
+	) -> None:
+		"""批量写入同一 stage 的多条有向边，仅复制一次对应 bandwidth inner dict."""
+		source_inner = self.bandwidth_by_ordered_pool_pair.get(pool_od)
+		if source_inner is None:
+			return
+
+		updated_inner: dict[tuple[int, int], float] | None = None
+		for (directed_from, directed_to), delta in edge_deltas.items():
+			if directed_from == directed_to:
+				raise ValueError("directed_from and directed_to must differ")
+			if delta == 0.0 or (directed_from, directed_to) not in source_inner:
+				continue
+			if updated_inner is None:
+				updated_inner = dict(source_inner)
+			updated_inner[(directed_from, directed_to)] += delta
+		if updated_inner is None:
+			return
+
+		updated_bandwidth = dict(self.bandwidth_by_ordered_pool_pair)
+		updated_bandwidth[pool_od] = updated_inner
+		self.bandwidth_by_ordered_pool_pair = updated_bandwidth
+
 	def apply_link_bandwidth_share(
 		self,
 		frame_id_a: int,
