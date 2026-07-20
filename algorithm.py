@@ -1229,6 +1229,15 @@ class Topology:
 				f"required_links_per_pair must be positive, "
 				f"got {required_links_per_pair}"
 			)
+		if len(cluster) == 1 and required_links_per_pair == 1:
+			pair = next(iter(cluster))
+			frame_id_a, frame_id_b = pair
+			for oxc in self.iter_oxcs():
+				if not oxc.check_link(frame_id_a, frame_id_b):
+					continue
+				return {pair: (oxc.oxc_id,)}
+			return None
+
 		sorted_pairs = self._sort_link_cluster_by_frame_port_count(cluster)
 		oxcs = tuple(self.iter_oxcs())
 		sim_free_counts = {
@@ -1532,8 +1541,8 @@ class Topology:
 			return False
 		return t_reduction_s > best_t_reduction_s
 
-	@staticmethod
 	def _compute_stage_candidate_local_result(
+		self,
 		task: InferenceTask,
 		pool_od: tuple[str, str],
 		ideal_shares: Mapping[tuple[int, int], float],
@@ -1716,6 +1725,89 @@ class Topology:
 						directed_usage.get(directed_edge, 0.0) + delta
 					)
 
+	def _try_preprocess_single_cluster_stage(
+		self,
+		stage_infos: Mapping[
+			tuple[str, tuple[str, str]], ClusterStageBandwidthInfo
+		],
+		directed_usage: dict[tuple[int, int], float],
+	) -> bool:
+		"""单候选 stage 无需比较边际效益，直接分配到任一边饱和."""
+		if len(stage_infos) != 1:
+			return False
+
+		stage, info = next(iter(stage_infos.items()))
+		task_name, pool_od = stage
+		current_timing = self.task_instance_time_s.get(task_name)
+		if current_timing is None:
+			return False
+		if (
+			not math.isfinite(current_timing.instance_time_s)
+			or current_timing.instance_time_s <= 0.0
+			or not math.isfinite(current_timing.ttft.total_s())
+			or not math.isfinite(current_timing.tbt.total_s(info.task.model_layers))
+		):
+			return False
+
+		allocated = False
+		while True:
+			share_plan = self._compute_capped_stage_unit_shares(
+				info.task,
+				pool_od,
+				info.edges,
+				info.unit_bandwidth,
+				directed_usage,
+				ideal_shares=info.ideal_shares,
+			)
+			if share_plan is None:
+				break
+			_, share_scale = share_plan
+			edge_deltas = {
+				directed_edge: ideal_share * share_scale
+				for directed_edge, ideal_share in info.ideal_shares.items()
+			}
+			self._apply_directed_stage_bandwidth_shares(
+				info.task,
+				pool_od,
+				edge_deltas,
+				sync_time=False,
+			)
+			allocated = True
+			for directed_edge, delta in edge_deltas.items():
+				directed_usage[directed_edge] = (
+					directed_usage.get(directed_edge, 0.0) + delta
+				)
+			if any(
+				directed_usage[directed_edge]
+				>= self._directed_edge_bandwidth_cap(directed_edge[0])
+				- BANDWIDTH_EPS
+				for directed_edge in info.edges
+			):
+				break
+
+		if not allocated:
+			return True
+
+		updated_stage_latency_s = info.task.compute_stage_latency_excluding_edges(
+			pool_od,
+			(),
+		)
+		updated_ttft, updated_tbt = info.task.ttft_tbt_after_stage_latency_change(
+			pool_od,
+			updated_stage_latency_s,
+			current_timing.ttft,
+			current_timing.tbt,
+		)
+		updated_timing = instance_timing_from_ttft_tbt(
+			info.task,
+			updated_ttft,
+			updated_tbt,
+		)
+		info.task.current_ttft = updated_ttft
+		info.task.current_tbt = updated_tbt
+		self.task_instance_time_s[task_name] = updated_timing
+		return True
+
 	def _preprocess_cluster_bandwidth_units(
 		self,
 		cluster: frozenset[tuple[int, int]],
@@ -1725,6 +1817,9 @@ class Topology:
 		stage_infos, stages_by_edge = (
 			self._build_cluster_stage_bandwidth_indices(cluster)
 		)
+		if self._try_preprocess_single_cluster_stage(stage_infos, directed_usage):
+			return
+
 		active_ordered_stages = sorted(stage_infos)
 		bottleneck_names = self._bottleneck_task_names()
 		fixed_instance_time_s = (
