@@ -2024,7 +2024,7 @@ class Topology:
 			task_baselines.pop(task.name, None)
 			if peer_instance_time_s is not None:
 				peer_instance_time_s[task.name] = best_updated_timing.instance_time_s
-			# bottleneck_names = self._bottleneck_task_names()
+			bottleneck_names = self._bottleneck_task_names()
 
 			saturated_edges = [
 				directed_edge
