@@ -1,7 +1,8 @@
 """
 拓扑与连边调度骨架:框,交换机,全局任务.
 
-拓扑连接清单由 topology_builder 生成;用例配置见 {cwd}/{task_name}/task_config.json.
+拓扑连接清单由 topology_builder 生成;用例配置见
+{project_root}/test_cases/{task_name}/task_config.json.
 支持 --task-name=task1,task2 依次独立运行各用例目录.
 """
 
@@ -37,6 +38,8 @@ BANDWIDTH_UNIT = 10
 BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
+PROJECT_ROOT = Path(__file__).resolve().parent
+TEST_CASES_DIR = PROJECT_ROOT / "test_cases"
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
 DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
 
@@ -158,18 +161,18 @@ def _a_pool_card_count(pool_to_nodes: Mapping[str, Sequence[int]]) -> int:
 
 
 def resolve_task_dir(task_name: str) -> Path:
-	"""解析用例目录: {cwd}/{task_name}."""
+	"""解析用例目录: {project_root}/test_cases/{task_name}."""
 	if not task_name or task_name.strip() != task_name:
 		raise ValueError(f"invalid task_name {task_name!r}")
 	if "/" in task_name or "\\" in task_name or ".." in task_name:
 		raise ValueError(
 			f"task_name must be a single directory name, got {task_name!r}"
 		)
-	return Path.cwd() / task_name
+	return TEST_CASES_DIR / task_name
 
 
 def resolve_task_config_path(task_name: str) -> Path:
-	"""解析用例目录下的 task_config.json: {cwd}/{task_name}/task_config.json."""
+	"""解析用例目录下的 task_config.json: test_cases/{task_name}/task_config.json."""
 	return resolve_task_dir(task_name) / "task_config.json"
 
 
@@ -183,7 +186,7 @@ def algorithm_output_filename(mode: str, t_mode: str) -> str:
 
 
 def resolve_algorithm_output_path(task_name: str, mode: str, t_mode: str) -> Path:
-	"""算法运行输出文件: {cwd}/{task_name}/algorithm_output_{mode}_{t_mode}.txt."""
+	"""算法运行输出文件: test_cases/{task_name}/algorithm_output_{mode}_{t_mode}.txt."""
 	return resolve_task_dir(task_name) / algorithm_output_filename(mode, t_mode)
 
 
@@ -3041,7 +3044,7 @@ def run_task_suite(
 	if not config_path.is_file():
 		raise FileNotFoundError(
 			f"config file not found: {config_path} "
-			f"(expected {task_name}/task_config.json under cwd={Path.cwd()})"
+			f"(expected {task_name}/task_config.json under {TEST_CASES_DIR})"
 		)
 	config = load_task_config(config_path)
 
@@ -3122,7 +3125,7 @@ def main() -> None:
 		metavar="NAME[,NAME...]",
 		help=(
 			"用例目录名(必填),多个用逗号分隔;依次独立运行各 "
-			"{cwd}/{NAME}/task_config.json"
+			"{project_root}/test_cases/{NAME}/task_config.json"
 		),
 	)
 	parser.add_argument(

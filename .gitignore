@@ -1,8 +1,8 @@
 # Algorithm run outputs
-/set*/algorithm_output_*.txt
+/test_cases/set*/algorithm_output_*.txt
 
 # Generated topology files
-/set*/topology_links_frames*_cards*.txt
+/test_cases/set*/topology_links_frames*_cards*.txt
 
 # IDE project settings
 .idea/
