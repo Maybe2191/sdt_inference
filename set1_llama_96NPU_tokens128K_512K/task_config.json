@@ -1,0 +1,31 @@
+{
+  "topology": {
+    "num_frames": 3,
+    "cards_per_frame": 96,
+    "convergence_ratio": "3:1"
+  },
+  "tasks": [
+    {
+      "name": "llama2_70B",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.1,
+      "input_tokens": 512000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "0..63"},
+        {"pool": "A", "nodes": "96..127"},
+        {"pool": "F", "nodes": "128..159"},
+        {"pool": "K", "nodes": "192..287"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 80,
+          "num_kv_heads": 8,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    }
+  ]
+}

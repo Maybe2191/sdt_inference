@@ -1,0 +1,84 @@
+{
+  "topology": {
+    "num_frames": 9,
+    "cards_per_frame": 64,
+    "convergence_ratio": "1:1"
+  },
+  "tasks": [
+    {
+      "name": "dsv3_1",
+      "ttft_limit_s": 1.0,
+      "tbt_limit_s": 0.05,
+      "input_tokens": 128000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "H": 7168,
+      "topK": 8,
+      "model_layers": 58,
+      "placements": [
+        {"pool": "P", "nodes": "384..415"},
+        {"pool": "A", "nodes": "0..95"},
+        {"pool": "F", "nodes": "96..127"},
+        {"pool": "K", "nodes": "512..575"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 61,
+          "num_kv_heads": 576,
+          "d_head": 1,
+          "torch_dbytes": "float16"
+        }
+      }
+    },
+    {
+      "name": "dsv3_2",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.1,
+      "input_tokens": 512000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "H": 7168,
+      "topK": 8,
+      "model_layers": 58,
+      "placements": [
+        {"pool": "P", "nodes": "416..447"},
+        {"pool": "A", "nodes": "128..223"},
+        {"pool": "F", "nodes": "224..255"},
+        {"pool": "K", "nodes": "512..575"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 61,
+          "num_kv_heads": 576,
+          "d_head": 1,
+          "torch_dbytes": "float16"
+        }
+      }
+    },
+    {
+      "name": "dsv3_3",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.1,
+      "input_tokens": 512000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "H": 7168,
+      "topK": 8,
+      "model_layers": 58,
+      "placements": [
+        {"pool": "P", "nodes": "448..511"},
+        {"pool": "A", "nodes": "256..351"},
+        {"pool": "F", "nodes": "352..383"},
+        {"pool": "K", "nodes": "512..575"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 61,
+          "num_kv_heads": 576,
+          "d_head": 1,
+          "torch_dbytes": "float16"
+        }
+      }
+    }
+  ]
+}

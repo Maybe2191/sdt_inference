@@ -1,0 +1,12 @@
+# Algorithm run outputs
+/set*/algorithm_output_*.txt
+
+# Generated topology files
+/set*/topology_links_frames*_cards*.txt
+
+# IDE project settings
+.idea/
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

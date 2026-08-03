@@ -1,0 +1,97 @@
+{
+  "topology": {
+    "num_frames": 3,
+    "cards_per_frame": 96,
+    "convergence_ratio": "3:1"
+  },
+  "tasks": [
+    {
+      "name": "qwen3_235B_A22B_1",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.08,
+      "input_tokens": 32000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "0..15"},
+        {"pool": "A", "nodes": "16..23"},
+        {"pool": "F", "nodes": "24..31"},
+        {"pool": "K", "nodes": "192..287"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 94,
+          "num_kv_heads": 4,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    },
+    {
+      "name": "qwen3_235B_A22B_2",
+      "ttft_limit_s": 6.0,
+      "tbt_limit_s": 0.08,
+      "input_tokens": 32000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "32..47"},
+        {"pool": "A", "nodes": "48..55"},
+        {"pool": "F", "nodes": "56..63"},
+        {"pool": "K", "nodes": "192..287"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 94,
+          "num_kv_heads": 4,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    },
+    {
+      "name": "qwen3_235B_A22B_3",
+      "ttft_limit_s": 1.0,
+      "tbt_limit_s": 0.03,
+      "input_tokens": 8000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "96..111"},
+        {"pool": "A", "nodes": "112..119"},
+        {"pool": "F", "nodes": "120..127"},
+        {"pool": "K", "nodes": "192..287"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 94,
+          "num_kv_heads": 4,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    },
+    {
+      "name": "qwen3_235B_A22B_4",
+      "ttft_limit_s": 1.0,
+      "tbt_limit_s": 0.03,
+      "input_tokens": 8000,
+      "output_tokens": 1000,
+      "batch_size": 32,
+      "placements": [
+        {"pool": "P", "nodes": "128..143"},
+        {"pool": "A", "nodes": "144..151"},
+        {"pool": "F", "nodes": "152..159"},
+        {"pool": "K", "nodes": "192..287"}
+      ],
+      "data_volume": {
+        "model": {
+          "L": 94,
+          "num_kv_heads": 4,
+          "d_head": 128,
+          "torch_dbytes": "float16"
+        }
+      }
+    }
+  ]
+}
