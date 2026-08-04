@@ -4,6 +4,9 @@
 # Generated topology files
 /test_cases/set*/topology_links_frames*_cards*.txt
 
+# Generated TPS comparison workbook
+/tps_comparison.xlsx
+
 # IDE project settings
 .idea/
 
