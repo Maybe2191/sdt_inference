@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.chart import LineChart, Reference
 from openpyxl.styles import Alignment, Font
+from openpyxl.worksheet.worksheet import Worksheet
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -181,6 +183,44 @@ def collect_tables(
 	)
 
 
+def add_tps_line_chart(worksheet: Worksheet, logical_case: str) -> None:
+	"""Add one line per topology mode and one point per control column."""
+	if worksheet.max_row < 2 or worksheet.max_column < 2:
+		return
+
+	chart = LineChart()
+	chart.title = f"{logical_case} Effective TPS"
+	chart.y_axis.title = "Effective TPS"
+	chart.x_axis.title = "Control group"
+	chart.style = 2
+	chart.height = 9
+	chart.width = 22
+	chart.legend.position = "r"
+	chart.display_blanks = "gap"
+
+	data = Reference(
+		worksheet,
+		min_col=1,
+		max_col=worksheet.max_column,
+		min_row=2,
+		max_row=worksheet.max_row,
+	)
+	categories = Reference(
+		worksheet,
+		min_col=2,
+		max_col=worksheet.max_column,
+		min_row=1,
+	)
+	chart.add_data(data, titles_from_data=True, from_rows=True)
+	chart.set_categories(categories)
+	for series in chart.series:
+		series.marker.symbol = "circle"
+		series.marker.size = 6
+		series.graphicalProperties.line.width = 22000
+
+	worksheet.add_chart(chart, f"A{worksheet.max_row + 3}")
+
+
 def write_workbook(
 	output_path: Path,
 	tables: dict[str, dict[str, dict[str, str]]],
@@ -222,6 +262,8 @@ def write_workbook(
 			)
 			for cell in column_cells[1:]:
 				cell.number_format = "0.######"
+
+		add_tps_line_chart(worksheet, logical_case)
 
 	workbook.save(output_path)
 
