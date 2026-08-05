@@ -342,6 +342,7 @@ def add_tps_line_chart(
 	chart.height = 8.5
 	chart.width = 14.5
 	chart.legend.position = "r"
+	chart.legend.overlay = False
 	chart.display_blanks = "gap"
 	chart.visible_cells_only = False
 	chart.x_axis.tickLblPos = "low"
