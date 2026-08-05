@@ -10,7 +10,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.chart import LineChart, Reference, Series
-from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.data_source import AxDataSource, StrRef
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
@@ -232,95 +232,105 @@ def collect_tables(
 	)
 
 
-def write_comparison_table(
+def write_data_table(
 	worksheet: Worksheet,
-	*,
-	start_col: int,
-	title: str,
-	fixed_header: str,
-	fixed_attribute: str,
 	topology_rows: dict[str, dict[str, str]],
-	mode_configurations: dict[str, ModeConfiguration],
 	variants: list[str],
-) -> tuple[int, int, int, int]:
-	"""Write one comparison table and return its chart reference boundaries."""
-	if not variants:
-		raise ValueError(f"cannot write comparison table without variants: {title}")
-
-	title_row = 1
-	header_row = 2
-	first_data_row = 3
-	end_col = start_col + len(variants) + 1
-	worksheet.merge_cells(
-		start_row=title_row,
-		start_column=start_col,
-		end_row=title_row,
-		end_column=end_col,
-	)
-	title_cell = worksheet.cell(row=title_row, column=start_col, value=title)
-	title_cell.font = Font(bold=True)
-	title_cell.alignment = Alignment(horizontal="center")
-
-	headers = ["mode", fixed_header, *variants]
-	for offset, header in enumerate(headers):
-		cell = worksheet.cell(
-			row=header_row,
-			column=start_col + offset,
-			value=header,
-		)
+) -> tuple[int, int]:
+	"""Write the original wide TPS table without changing its visible layout."""
+	worksheet.append(["mode", *variants])
+	for cell in worksheet[1]:
 		cell.font = Font(bold=True)
 		cell.alignment = Alignment(horizontal="center")
 
 	topologies = sorted(topology_rows, key=topology_sort_key)
-	for row_offset, topology in enumerate(topologies):
-		row = first_data_row + row_offset
-		configuration = mode_configurations.get(topology)
-		fixed_value = (
-			getattr(configuration, fixed_attribute)
-			if configuration is not None
-			else ""
+	for topology in topologies:
+		cells = topology_rows[topology]
+		values = [
+			float(cells.get(variant, "")) if cells.get(variant, "") else None
+			for variant in variants
+		]
+		worksheet.append([topology, *values])
+
+	worksheet.freeze_panes = "B2"
+	worksheet.auto_filter.ref = (
+		f"A1:{get_column_letter(len(variants) + 1)}{len(topologies) + 1}"
+	)
+	worksheet.column_dimensions["A"].width = 12
+	for column_cells in worksheet.iter_cols(
+		min_col=2,
+		max_col=len(variants) + 1,
+	):
+		header = str(column_cells[0].value)
+		worksheet.column_dimensions[column_cells[0].column_letter].width = max(
+			15, len(header) + 2
 		)
-		worksheet.cell(row=row, column=start_col, value=topology)
-		worksheet.cell(row=row, column=start_col + 1, value=fixed_value)
-		for variant_offset, variant in enumerate(variants):
-			value = topology_rows[topology].get(variant, "")
-			cell = worksheet.cell(
-				row=row,
-				column=start_col + 2 + variant_offset,
-				value=float(value) if value else None,
-			)
+		for cell in column_cells[1:]:
 			cell.number_format = "0.######"
 
-	worksheet.column_dimensions[get_column_letter(start_col)].width = 12
-	worksheet.column_dimensions[get_column_letter(start_col + 1)].width = max(
-		20, len(fixed_header) + 2
-	)
-	for variant_offset, variant in enumerate(variants):
-		worksheet.column_dimensions[
-			get_column_letter(start_col + 2 + variant_offset)
-		].width = max(15, len(variant) + 2)
+	return 2, len(topologies) + 1
 
-	return (
-		header_row,
-		first_data_row,
-		first_data_row + len(topologies) - 1,
-		start_col + 2,
+
+def write_hidden_chart_data(
+	worksheet: Worksheet,
+	*,
+	start_col: int,
+	first_data_row: int,
+	last_data_row: int,
+	topology_rows: dict[str, dict[str, str]],
+	variants: list[str],
+) -> tuple[int, int]:
+	"""Write hidden contiguous values for a chart with non-adjacent columns."""
+	for offset, variant in enumerate(variants):
+		column = start_col + offset
+		worksheet.cell(row=1, column=column, value=variant)
+		worksheet.column_dimensions[get_column_letter(column)].hidden = True
+
+	for row, topology in zip(
+		range(first_data_row, last_data_row + 1),
+		sorted(topology_rows, key=topology_sort_key),
+	):
+		for offset, variant in enumerate(variants):
+			value = topology_rows[topology].get(variant, "")
+			worksheet.cell(
+				row=row,
+				column=start_col + offset,
+				value=float(value) if value else None,
+			)
+
+	return start_col, start_col + len(variants) - 1
+
+
+def joined_configuration_label(
+	mode_configurations: dict[str, ModeConfiguration],
+	attribute: str,
+) -> str:
+	"""Join distinct fixed configuration labels for a chart title."""
+	values = sorted(
+		{
+			getattr(configuration, attribute)
+			for configuration in mode_configurations.values()
+		}
 	)
+	if not values:
+		return "unknown"
+	return " | ".join(values)
 
 
 def add_tps_line_chart(
 	worksheet: Worksheet,
 	*,
 	title: str,
-	start_col: int,
+	mode_col: int,
 	header_row: int,
 	first_data_row: int,
 	last_data_row: int,
 	first_value_col: int,
 	last_value_col: int,
+	anchor_col: int,
 	anchor_row: int,
 ) -> None:
-	"""Add one mode line with value labels across a comparison table."""
+	"""Add one mode line across the selected comparison columns."""
 	if first_data_row > last_data_row or first_value_col > last_value_col:
 		return
 
@@ -333,8 +343,8 @@ def add_tps_line_chart(
 	chart.width = 14.5
 	chart.legend.position = "r"
 	chart.display_blanks = "gap"
-	chart.dLbls = DataLabelList()
-	chart.dLbls.showVal = True
+	chart.visible_cells_only = False
+	chart.x_axis.tickLblPos = "low"
 
 	categories = Reference(
 		worksheet,
@@ -342,7 +352,6 @@ def add_tps_line_chart(
 		max_col=last_value_col,
 		min_row=header_row,
 	)
-	chart.set_categories(categories)
 	for row in range(first_data_row, last_data_row + 1):
 		values = Reference(
 			worksheet,
@@ -353,16 +362,17 @@ def add_tps_line_chart(
 		)
 		series = Series(
 			values,
-			title=str(worksheet.cell(row=row, column=start_col).value),
+			title=str(worksheet.cell(row=row, column=mode_col).value),
 		)
 		series.marker.symbol = "circle"
 		series.marker.size = 6
 		series.graphicalProperties.line.width = 22000
+		series.cat = AxDataSource(strRef=StrRef(f=str(categories)))
 		chart.series.append(series)
 
 	worksheet.add_chart(
 		chart,
-		f"{get_column_letter(start_col)}{anchor_row}",
+		f"{get_column_letter(anchor_col)}{anchor_row}",
 	)
 
 
@@ -372,7 +382,7 @@ def write_workbook(
 	variants: list[str],
 	mode_configurations: dict[str, dict[str, ModeConfiguration]],
 ) -> None:
-	"""Write two comparison tables and charts per logical-case worksheet."""
+	"""Write the original table plus two comparison charts per worksheet."""
 	if not tables:
 		raise ValueError("cannot write an empty TPS workbook")
 
@@ -396,52 +406,57 @@ def write_workbook(
 	for logical_case, topology_rows in sorted(tables.items()):
 		worksheet = workbook.create_sheet(title=logical_case)
 		configurations = mode_configurations.get(logical_case, {})
-		tbt_start_col = 1
-		tbt_bounds = write_comparison_table(
+		first_data_row, last_data_row = write_data_table(
 			worksheet,
-			start_col=tbt_start_col,
-			title="TBT limit comparison",
-			fixed_header="fixed input_tokens",
-			fixed_attribute="input_tokens",
 			topology_rows=topology_rows,
-			mode_configurations=configurations,
-			variants=tbt_variants,
+			variants=variants,
 		)
-		token_start_col = tbt_start_col + len(tbt_variants) + 3
-		token_bounds = write_comparison_table(
+		hidden_start_col = len(variants) + 4
+		token_first_col, token_last_col = write_hidden_chart_data(
 			worksheet,
-			start_col=token_start_col,
-			title="Input token comparison",
-			fixed_header="fixed tbt_limit_s",
-			fixed_attribute="tbt_limits",
+			start_col=hidden_start_col,
+			first_data_row=first_data_row,
+			last_data_row=last_data_row,
 			topology_rows=topology_rows,
-			mode_configurations=configurations,
 			variants=token_variants,
 		)
-		anchor_row = max(tbt_bounds[2], token_bounds[2]) + 3
+		input_tokens = joined_configuration_label(
+			configurations, "input_tokens"
+		)
+		tbt_limits = joined_configuration_label(
+			configurations, "tbt_limits"
+		)
+		anchor_row = last_data_row + 3
 		add_tps_line_chart(
 			worksheet,
-			title=f"{logical_case} TBT limit comparison",
-			start_col=tbt_start_col,
-			header_row=tbt_bounds[0],
-			first_data_row=tbt_bounds[1],
-			last_data_row=tbt_bounds[2],
-			first_value_col=tbt_bounds[3],
-			last_value_col=tbt_bounds[3] + len(tbt_variants) - 1,
+			title=(
+				f"{logical_case} TBT limit comparison "
+				f"(input_tokens: {input_tokens})"
+			),
+			mode_col=1,
+			header_row=1,
+			first_data_row=first_data_row,
+			last_data_row=last_data_row,
+			first_value_col=2,
+			last_value_col=len(tbt_variants) + 1,
+			anchor_col=1,
 			anchor_row=anchor_row,
 		)
 		add_tps_line_chart(
 			worksheet,
-			title=f"{logical_case} input token comparison",
-			start_col=token_start_col,
-			header_row=token_bounds[0],
-			first_data_row=token_bounds[1],
-			last_data_row=token_bounds[2],
-			first_value_col=token_bounds[3],
-			last_value_col=token_bounds[3] + len(token_variants) - 1,
+			title=(
+				f"{logical_case} input token comparison "
+				f"(tbt_limit_s: {tbt_limits})"
+			),
+			mode_col=1,
+			header_row=1,
+			first_data_row=first_data_row,
+			last_data_row=last_data_row,
+			first_value_col=token_first_col,
+			last_value_col=token_last_col,
+			anchor_col=9,
 			anchor_row=anchor_row,
 		)
-		worksheet.freeze_panes = "A3"
 
 	workbook.save(output_path)
 
