@@ -252,7 +252,7 @@ def write_data_table(
 		]
 		worksheet.append([topology, *values])
 
-	worksheet.freeze_panes = "B2"
+	worksheet.freeze_panes = None
 	worksheet.auto_filter.ref = (
 		f"A1:{get_column_letter(len(variants) + 1)}{len(topologies) + 1}"
 	)
@@ -365,6 +365,7 @@ def add_tps_line_chart(
 			values,
 			title=str(worksheet.cell(row=row, column=mode_col).value),
 		)
+		series.smooth = False
 		series.marker.symbol = "circle"
 		series.marker.size = 6
 		series.graphicalProperties.line.width = 22000
