@@ -130,9 +130,9 @@ def parse_effective_tps(output_path: Path) -> str:
 
 
 def variant_sort_key(variant: str) -> tuple[int, int, int, str]:
-	"""Sort baseline, TBT controls, token controls, then unknown variants."""
+	"""Sort TBT controls with the 50/100 baseline, then token controls."""
 	if variant == BASELINE:
-		return 0, 0, 0, variant
+		return 1, 50, 100, variant
 
 	tbt_match = TBT_VARIANT_RE.fullmatch(variant)
 	if tbt_match is not None:
