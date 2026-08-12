@@ -577,8 +577,6 @@ class StageCandidateEvaluation:
 
 	share_scale: float
 	baseline_timing: TaskInstanceTiming
-	current_max_instance_time_s: float
-	peer_max_instance_time_s: float
 	effect: float
 	t_reduction_s: float
 	updated_nr: float
@@ -597,6 +595,7 @@ class TaskTpsDetail:
 	instance_time_s: float
 	satisfies_limits: bool
 	tokens: int
+	effective_tps: float
 
 
 @dataclass(frozen=True)
@@ -614,10 +613,7 @@ class TheoreticalTpsState:
 	"""可供 cluster 模拟增量更新的理论 TPS 状态."""
 
 	effective_tps: float
-	sum_nr: float
-	nr_by_task: dict[str, float]
-	degraded_task_names: frozenset[str]
-	instance_times_desc: tuple[tuple[float, str], ...]
+	tps_by_task: dict[str, float]
 
 
 @dataclass
@@ -1586,30 +1582,37 @@ class Topology:
 		updated_nr: float,
 		updated_instance_time_s: float,
 		updated_satisfies_limits: bool,
-		current_max_instance_time_s: float,
-		peer_max_instance_time_s: float,
 	) -> tuple[float, float]:
-		"""使用候选本地结果和当前全局时间上下文计算 marginal effect."""
+		"""使用当前实例自身的 t 计算带宽单元 marginal effect."""
+		t_reduction_s = (
+			baseline.current_timing.instance_time_s - updated_instance_time_s
+		)
+		if unit_bandwidth <= 0.0:
+			return float("-inf"), t_reduction_s
+
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
-			updated_t = current_max_instance_time_s
+			current_t = self._fixed_limit_instance_time_s()
+			updated_t = current_t
 		else:
-			updated_t = max(
-				updated_instance_time_s,
-				peer_max_instance_time_s,
-			)
+			current_t = baseline.current_timing.instance_time_s
+			updated_t = updated_instance_time_s
 			if not updated_satisfies_limits:
 				updated_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
-		current_t = current_max_instance_time_s
-		if baseline.degrade_current_t:
-			current_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
+			if baseline.degrade_current_t:
+				current_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
+		if (
+			current_t <= 0.0
+			or updated_t <= 0.0
+			or not math.isfinite(current_t)
+			or not math.isfinite(updated_t)
+		):
+			return float("-inf"), t_reduction_s
+
 		current_marginal_benefit = baseline.current_nr / current_t
 		updated_marginal_benefit = updated_nr / updated_t
 		effect = (
 			updated_marginal_benefit - current_marginal_benefit
 		) / unit_bandwidth
-		t_reduction_s = (
-			baseline.current_timing.instance_time_s - updated_instance_time_s
-		)
 		return effect, t_reduction_s
 
 	def _build_task_stage_marginal_baseline(
@@ -1825,16 +1828,6 @@ class Topology:
 
 		active_ordered_stages = sorted(stage_infos)
 		bottleneck_names = self._bottleneck_task_names()
-		fixed_instance_time_s = (
-			self._fixed_limit_instance_time_s()
-			if self.instance_time_mode is InstanceTimeMode.LIMIT
-			else None
-		)
-		peer_instance_time_s = (
-			task_instance_time_s_map(self.task_instance_time_s)
-			if self.instance_time_mode is not InstanceTimeMode.LIMIT
-			else None
-		)
 		task_baselines: dict[str, TaskStageMarginalBaseline] = {}
 		unchanged_stage_latency_s: dict[
 			tuple[str, tuple[str, str]], float
@@ -1849,25 +1842,6 @@ class Topology:
 			best_evaluation: StageCandidateEvaluation | None = None
 			best_effect = float("-inf")
 			best_t_reduction_s = 0.0
-			if fixed_instance_time_s is not None:
-				current_max_instance_time_s = fixed_instance_time_s
-				max_instance_time_task_name: str | None = None
-				second_max_instance_time_s = 0.0
-			elif peer_instance_time_s:
-				max_instance_time_task_name, current_max_instance_time_s = max(
-					peer_instance_time_s.items(),
-					key=lambda item: item[1],
-				)
-				second_max_instance_time_s = max(
-					(
-						instance_time_s
-						for task_name, instance_time_s in peer_instance_time_s.items()
-						if task_name != max_instance_time_task_name
-					),
-					default=0.0,
-				)
-			else:
-				raise RuntimeError("ACTUAL mode requires task instance times")
 
 			for stage in active_ordered_stages:
 				task_name, pool_od = stage
@@ -1901,11 +1875,6 @@ class Topology:
 							info.edge_set,
 						)
 					)
-				peer_max_instance_time_s = (
-					second_max_instance_time_s
-					if task_name == max_instance_time_task_name
-					else current_max_instance_time_s
-				)
 				local_result_changed = (
 					evaluation is None
 					or evaluation.share_scale != share_scale
@@ -1932,13 +1901,7 @@ class Topology:
 						evaluation.updated_satisfies_limits
 					)
 					updated_stage_latency_s = evaluation.updated_stage_latency_s
-				if (
-					local_result_changed
-					or evaluation.current_max_instance_time_s
-					   != current_max_instance_time_s
-					or evaluation.peer_max_instance_time_s
-					   != peer_max_instance_time_s
-				):
+				if local_result_changed:
 					effect, t_reduction_s = (
 						self._compute_stage_unit_marginal_effect(
 							info.unit_bandwidth,
@@ -1946,15 +1909,11 @@ class Topology:
 							updated_nr,
 							updated_instance_time_s,
 							updated_satisfies_limits,
-							current_max_instance_time_s,
-							peer_max_instance_time_s,
 						)
 					)
 					evaluation = StageCandidateEvaluation(
 						share_scale=share_scale,
 						baseline_timing=baseline.current_timing,
-						current_max_instance_time_s=current_max_instance_time_s,
-						peer_max_instance_time_s=peer_max_instance_time_s,
 						effect=effect,
 						t_reduction_s=t_reduction_s,
 						updated_nr=updated_nr,
@@ -2025,8 +1984,6 @@ class Topology:
 			task.current_tbt = best_updated_timing.tbt
 			self.task_instance_time_s[task.name] = best_updated_timing
 			task_baselines.pop(task.name, None)
-			if peer_instance_time_s is not None:
-				peer_instance_time_s[task.name] = best_updated_timing.instance_time_s
 			bottleneck_names = self._bottleneck_task_names()
 
 			saturated_edges = [
@@ -2083,28 +2040,22 @@ class Topology:
 		"""全量计算当前理论有效 TPS."""
 		return self._build_theoretical_tps_state().effective_tps
 
-	def _theoretical_tps_from_aggregates(
+	def _task_theoretical_effective_tps(
 		self,
-		sum_nr: float,
-		max_instance_time_s: float,
-		degraded_task_count: int,
-		task_count: int,
+		task: InferenceTask,
+		timing: TaskInstanceTiming,
 	) -> float:
-		"""由增量聚合值计算理论 TPS."""
-		if task_count <= 0:
-			return 0.0
+		"""以单实例自身的 t 计算 sigmoid 调整后的理论有效 TPS."""
+		nr = task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
-			max_t = self._fixed_limit_instance_time_s()
+			t = self._fixed_limit_instance_time_s()
 		else:
-			multipliers: list[float] = []
-			if degraded_task_count > 0:
-				multipliers.append(DEFAULT_SLO_T_DEGRADATION_FACTOR)
-			if degraded_task_count < task_count:
-				multipliers.append(1.0)
-			max_t = max_instance_time_s * max(multipliers)
-		if max_t <= 0.0 or not math.isfinite(max_t):
+			t = timing.instance_time_s
+			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
+				t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
+		if t <= 0.0 or not math.isfinite(t):
 			return 0.0
-		return sum_nr / max_t
+		return nr / t
 
 	def _build_theoretical_tps_state(
 		self,
@@ -2112,9 +2063,7 @@ class Topology:
 	) -> TheoreticalTpsState:
 		"""全量构建一次理论 TPS 状态，供多个 cluster 模拟复用."""
 		timing_by_task = self.task_instance_time_s if timings is None else timings
-		nr_by_task: dict[str, float] = {}
-		degraded_task_names: set[str] = set()
-		instance_times: list[tuple[float, str]] = []
+		tps_by_task: dict[str, float] = {}
 		for task in self.iter_tasks():
 			timing = timing_by_task.get(task.name)
 			if timing is None:
@@ -2122,32 +2071,13 @@ class Topology:
 					task.bandwidth_by_ordered_pool_pair
 				)
 				timing = instance_timing_from_ttft_tbt(task, ttft, tbt)
-			nr_by_task[task.name] = task.compute_slo_adjusted_tokens(
-				timing.ttft, timing.tbt
+			tps_by_task[task.name] = self._task_theoretical_effective_tps(
+				task,
+				timing,
 			)
-			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
-				degraded_task_names.add(task.name)
-			instance_times.append((timing.instance_time_s, task.name))
-
-		instance_times_desc = tuple(
-			sorted(instance_times, key=lambda item: (-item[0], item[1]))
-		)
-		sum_nr = sum(nr_by_task.values())
-		max_instance_time_s = (
-			instance_times_desc[0][0] if instance_times_desc else 0.0
-		)
-		effective_tps = self._theoretical_tps_from_aggregates(
-			sum_nr,
-			max_instance_time_s,
-			len(degraded_task_names),
-			len(nr_by_task),
-		)
 		return TheoreticalTpsState(
-			effective_tps=effective_tps,
-			sum_nr=sum_nr,
-			nr_by_task=nr_by_task,
-			degraded_task_names=frozenset(degraded_task_names),
-			instance_times_desc=instance_times_desc,
+			effective_tps=sum(tps_by_task.values()),
+			tps_by_task=tps_by_task,
 		)
 
 	def _compute_incremental_after_tps(
@@ -2165,37 +2095,18 @@ class Topology:
 		if not changed_names:
 			return before_state.effective_tps
 
-		sum_nr = before_state.sum_nr
-		degraded_task_count = len(before_state.degraded_task_names)
-		max_changed_instance_time_s = 0.0
+		after_tps = before_state.effective_tps
 		for name in changed_names:
 			task = self.task_at(name)
 			if task is None:
 				continue
 			timing = after_timings[name]
-			sum_nr -= before_state.nr_by_task.get(name, 0.0)
-			sum_nr += task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
-			was_degraded = name in before_state.degraded_task_names
-			is_degraded = not task._satisfies_slo_limits(
-				timing.ttft, timing.tbt
+			after_tps -= before_state.tps_by_task.get(name, 0.0)
+			after_tps += self._task_theoretical_effective_tps(
+				task,
+				timing,
 			)
-			degraded_task_count += int(is_degraded) - int(was_degraded)
-			max_changed_instance_time_s = max(
-				max_changed_instance_time_s, timing.instance_time_s
-			)
-
-		max_unchanged_instance_time_s = 0.0
-		for instance_time_s, name in before_state.instance_times_desc:
-			if name in changed_names:
-				continue
-			max_unchanged_instance_time_s = instance_time_s
-			break
-		return self._theoretical_tps_from_aggregates(
-			sum_nr,
-			max(max_changed_instance_time_s, max_unchanged_instance_time_s),
-			degraded_task_count,
-			len(before_state.nr_by_task),
-		)
+		return after_tps
 
 	def _assign_bandwidth_unit_index(
 		self,
@@ -2708,14 +2619,16 @@ class Topology:
 
 	def compute_effective_tps(self) -> EffectiveTpsResult:
 		"""
-		有效 TPS = 满足 TTFT/TBT 门限的实例 tokens 之和 / max(各实例时间).
+		有效 TPS = 各实例有效 TPS 之和.
 
 		每个满足门限的实例 tokens = batch_size × output_tokens;
 		每个实例时间 = ttft + (output_tokens - 1) × tbt(秒).
+		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
 		details: list[TaskTpsDetail] = []
 		satisfying_tokens = 0
 		max_instance_time_s = 0.0
+		effective_tps = 0.0
 
 		for task in self.iter_tasks():
 			if (
@@ -2743,8 +2656,16 @@ class Topology:
 				and tbt_s <= task.tbt_limit_s
 			)
 			tokens = task.batch_size * task.output_tokens if satisfies else 0
+			task_effective_tps = (
+				tokens / instance_time_s
+				if tokens > 0
+				and instance_time_s > 0.0
+				and math.isfinite(instance_time_s)
+				else 0.0
+			)
 			satisfying_tokens += tokens
 			max_instance_time_s = max(max_instance_time_s, instance_time_s)
+			effective_tps += task_effective_tps
 
 			details.append(
 				TaskTpsDetail(
@@ -2754,16 +2675,12 @@ class Topology:
 					instance_time_s=instance_time_s,
 					satisfies_limits=satisfies,
 					tokens=tokens,
+					effective_tps=task_effective_tps,
 				)
 			)
 
 		if not details:
 			return EffectiveTpsResult(0.0, 0, 0.0, ())
-
-		if max_instance_time_s <= 0.0 or not math.isfinite(max_instance_time_s):
-			effective_tps = 0.0
-		else:
-			effective_tps = satisfying_tokens / max_instance_time_s
 
 		return EffectiveTpsResult(
 			effective_tps=effective_tps,
@@ -3097,7 +3014,8 @@ def run_task_suite(
 				run_output.write_line(
 					f"  task {detail.task_name!r}: ttft={detail.ttft_s:.6g}s, "
 					f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
-					f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}"
+					f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}, "
+					f"effective_tps={detail.effective_tps:.6g}"
 				)
 			run_output.write_line(
 				"=== final bandwidth allocation by task / stage / pool pair ==="
