@@ -38,8 +38,16 @@ BANDWIDTH_UNIT = 10
 BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
+COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
+ALPHA = 0.1
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_CASES_DIR = PROJECT_ROOT / "test_cases"
+CONTROL_CASE_SUFFIX_RE = re.compile(
+	r"(?P<suffix>_(?:tbt\d+_\d+|tokens\d+K_\d+K))$"
+)
+CLOS_CASE_ROOT_RE = re.compile(
+	r"^(?P<base>.+)_96NPU(?:_(?P<clos_index>[2-9]\d*))?$"
+)
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
 DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
 
@@ -190,6 +198,80 @@ def resolve_algorithm_output_path(task_name: str, mode: str, t_mode: str) -> Pat
 	return resolve_task_dir(task_name) / algorithm_output_filename(mode, t_mode)
 
 
+def _split_control_case_suffix(task_name: str) -> tuple[str, str]:
+	"""拆分控制组后缀,返回(基础目录名,含前导下划线的后缀)."""
+	match = CONTROL_CASE_SUFFIX_RE.search(task_name)
+	if match is None:
+		return task_name, ""
+	return task_name[:match.start()], match.group("suffix")
+
+
+def _parse_clos_case_name(task_name: str) -> tuple[str, str, str] | None:
+	"""解析 Clos 目录名,返回(逻辑用例名,clos模式,控制组后缀)."""
+	case_root, control_suffix = _split_control_case_suffix(task_name)
+	match = CLOS_CASE_ROOT_RE.fullmatch(case_root)
+	if match is None:
+		return None
+	clos_index = match.group("clos_index")
+	clos_baseline = "clos" if clos_index is None else f"clos{clos_index}"
+	return match.group("base"), clos_baseline, control_suffix
+
+
+def _parse_clos_baseline(value: str) -> str:
+	"""校验 --clos-baseline: clos / clos2 / clos3 / ..."""
+	if value == "clos":
+		return value
+	if re.fullmatch(r"clos[2-9]\d*", value) is not None:
+		return value
+	raise ValueError(
+		f"clos-baseline must be 'clos' or 'closN' (N >= 2), got {value!r}"
+	)
+
+
+def _clos_case_name(
+	task_name: str,
+	clos_baseline: str,
+) -> str:
+	"""由普通/Clos 用例名和目标 Clos 模式生成对应物理目录名."""
+	parsed = _parse_clos_case_name(task_name)
+	if parsed is None:
+		logical_case, control_suffix = _split_control_case_suffix(task_name)
+	else:
+		logical_case, _, control_suffix = parsed
+	clos_suffix = "" if clos_baseline == "clos" else f"_{clos_baseline[4:]}"
+	return f"{logical_case}_96NPU{clos_suffix}{control_suffix}"
+
+
+def compute_time_output_filename(t_mode: str) -> str:
+	"""Clos 计算时间中间文件名."""
+	if t_mode not in ("actual", "limit"):
+		raise ValueError(f"t_mode must be 'actual' or 'limit', got {t_mode!r}")
+	return f"{COMPUTE_TIME_OUTPUT_BASENAME}_{t_mode}.json"
+
+
+def resolve_compute_time_output_path(task_name: str, t_mode: str) -> Path:
+	"""解析指定 Clos 用例目录中的计算时间中间文件."""
+	return resolve_task_dir(task_name) / compute_time_output_filename(t_mode)
+
+
+def resolve_clos_compute_time_source(
+	task_name: str,
+	clos_baseline: str,
+	t_mode: str,
+) -> tuple[str, Path]:
+	"""解析计算时间来源;指定 ClosN 不存在时回退到主 Clos."""
+	preferred_case = _clos_case_name(task_name, clos_baseline)
+	preferred_config = resolve_task_config_path(preferred_case)
+	if clos_baseline == "clos" or preferred_config.is_file():
+		return (
+			preferred_case,
+			resolve_compute_time_output_path(preferred_case, t_mode),
+		)
+
+	fallback_case = _clos_case_name(task_name, "clos")
+	return fallback_case, resolve_compute_time_output_path(fallback_case, t_mode)
+
+
 def parse_task_names(task_names: str) -> list[str]:
 	"""解析 --task-name,支持逗号分隔的多个用例目录名."""
 	names = [part.strip() for part in task_names.split(",")]
@@ -304,8 +386,12 @@ def build_task_from_entry(
 		str(task_cfg["name"]),
 		pool_to_nodes,
 		cards_per_frame=cards_per_frame,
-		ttft_limit_s=float(task_cfg["ttft_limit_s"]),  # type: ignore[arg-type]
-		tbt_limit_s=float(task_cfg["tbt_limit_s"]),  # type: ignore[arg-type]
+		ttft_limit_s=(
+			float(task_cfg["ttft_limit_s"]) * ALPHA  # type: ignore[arg-type]
+		),
+		tbt_limit_s=(
+			float(task_cfg["tbt_limit_s"]) * ALPHA  # type: ignore[arg-type]
+		),
 		input_tokens=input_tokens,
 		output_tokens=output_tokens,
 		batch_size=batch_size,
@@ -2622,7 +2708,8 @@ class Topology:
 		有效 TPS = 各实例有效 TPS 之和.
 
 		每个满足门限的实例 tokens = batch_size × output_tokens;
-		每个实例时间 = ttft + (output_tokens - 1) × tbt(秒).
+		通信时间 = ttft + (output_tokens - 1) × tbt(秒);
+		端到端时间 = 通信时间 + Clos 推导的计算时间.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
 		details: list[TaskTpsDetail] = []
@@ -2646,11 +2733,13 @@ class Topology:
 			ttft_s = ttft.total_s()
 			tbt_s = tbt.total_s(task.model_layers)
 			decode_steps = max(0, task.output_tokens - 1)
-			instance_time_s = ttft_s + decode_steps * tbt_s
+			communication_time_s = ttft_s + decode_steps * tbt_s
+			instance_time_s = communication_time_s + task.compute_time_s
 
 			satisfies = (
 				math.isfinite(ttft_s)
 				and math.isfinite(tbt_s)
+				and math.isfinite(communication_time_s)
 				and math.isfinite(instance_time_s)
 				and ttft_s <= task.ttft_limit_s
 				and tbt_s <= task.tbt_limit_s
@@ -2943,11 +3032,129 @@ def print_inference_task_summary(
 			print(f"      ({fa} -> {fb}): {dv:.6g} Gb")
 
 
+def write_clos_compute_times(
+	topo: Topology,
+	*,
+	source_case: str,
+	clos_baseline: str,
+	t_mode: str,
+) -> Path:
+	"""由 Clos 最终通信时间推导各实例计算时间并写入 JSON."""
+	output_path = resolve_compute_time_output_path(source_case, t_mode)
+	task_payload: dict[str, dict[str, float]] = {}
+	for task in topo.iter_tasks():
+		ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+		communication_time_s = task.instance_time_s(ttft, tbt)
+		if communication_time_s <= 0.0 or not math.isfinite(communication_time_s):
+			raise ValueError(
+				f"task {task.name!r} has invalid Clos communication time "
+				f"{communication_time_s!r}"
+			)
+		compute_time_s = communication_time_s / ALPHA - communication_time_s
+		if compute_time_s < 0.0 or not math.isfinite(compute_time_s):
+			raise ValueError(
+				f"task {task.name!r} has invalid derived compute time "
+				f"{compute_time_s!r}"
+			)
+		task.compute_time_s = compute_time_s
+		task_payload[task.name] = {
+			"communication_time_s": communication_time_s,
+			"compute_time_s": compute_time_s,
+		}
+
+	payload = {
+		"schema_version": 1,
+		"alpha": ALPHA,
+		"source_case": source_case,
+		"source_baseline": clos_baseline,
+		"t_mode": t_mode,
+		"tasks": task_payload,
+	}
+	output_path.write_text(
+		json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+		encoding="utf-8",
+	)
+	return output_path
+
+
+def load_compute_times(
+	topo: Topology,
+	*,
+	source_case: str,
+	input_path: Path,
+	t_mode: str,
+) -> None:
+	"""读取 Clos 计算时间 JSON 并绑定到当前拓扑中的同名实例."""
+	if not input_path.is_file():
+		raise FileNotFoundError(
+			f"Clos compute-time file not found: {input_path}. Run "
+			f"'python algorithm.py --task-name {source_case} --mode oxc "
+			f"--t-mode {t_mode}' first."
+		)
+	payload = json.loads(input_path.read_text(encoding="utf-8"))
+	if not isinstance(payload, Mapping):
+		raise ValueError(f"compute-time file must contain an object: {input_path}")
+	if payload.get("schema_version") != 1:
+		raise ValueError(
+			f"unsupported compute-time schema_version in {input_path}: "
+			f"{payload.get('schema_version')!r}"
+		)
+	if payload.get("source_case") != source_case:
+		raise ValueError(
+			f"compute-time source_case mismatch in {input_path}: "
+			f"expected {source_case!r}, got {payload.get('source_case')!r}"
+		)
+	try:
+		file_alpha = float(payload["alpha"])
+	except (KeyError, TypeError, ValueError) as exc:
+		raise ValueError(f"invalid alpha in compute-time file: {input_path}") from exc
+	if not math.isclose(file_alpha, ALPHA, rel_tol=0.0, abs_tol=1e-12):
+		raise ValueError(
+			f"compute-time alpha mismatch in {input_path}: "
+			f"expected {ALPHA}, got {file_alpha}"
+		)
+	if payload.get("t_mode") != t_mode:
+		raise ValueError(
+			f"compute-time t_mode mismatch in {input_path}: "
+			f"expected {t_mode!r}, got {payload.get('t_mode')!r}"
+		)
+	task_payload = payload.get("tasks")
+	if not isinstance(task_payload, Mapping):
+		raise ValueError(f"missing tasks object in compute-time file: {input_path}")
+
+	expected_names = {task.name for task in topo.iter_tasks()}
+	actual_names = {str(name) for name in task_payload}
+	if actual_names != expected_names:
+		raise ValueError(
+			f"compute-time task names mismatch in {input_path}: "
+			f"expected {sorted(expected_names)}, got {sorted(actual_names)}"
+		)
+	for task in topo.iter_tasks():
+		entry = task_payload.get(task.name)
+		if not isinstance(entry, Mapping):
+			raise ValueError(
+				f"invalid compute-time entry for task {task.name!r} in {input_path}"
+			)
+		try:
+			compute_time_s = float(entry["compute_time_s"])
+		except (KeyError, TypeError, ValueError) as exc:
+			raise ValueError(
+				f"invalid compute_time_s for task {task.name!r} in {input_path}"
+			) from exc
+		if compute_time_s < 0.0 or not math.isfinite(compute_time_s):
+			raise ValueError(
+				f"task {task.name!r} has invalid compute_time_s "
+				f"{compute_time_s!r} in {input_path}"
+			)
+		task.compute_time_s = compute_time_s
+
+
 def run_task_suite(
 	task_name: str,
 	*,
 	mode: str,
 	t_mode: str,
+	clos_baseline: str = "clos",
 	profile: bool = False,
 ) -> Path:
 	"""读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
@@ -2981,6 +3188,26 @@ def run_task_suite(
 			for entry in iter_task_entries(config):
 				task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
 				topo.add_task(task)
+			clos_case = _parse_clos_case_name(task_name)
+			is_clos_source_run = clos_case is not None and mode == "oxc"
+			if not is_clos_source_run:
+				compute_source_case, compute_time_path = (
+					resolve_clos_compute_time_source(
+						task_name,
+						clos_baseline,
+						t_mode,
+					)
+				)
+				load_compute_times(
+					topo,
+					source_case=compute_source_case,
+					input_path=compute_time_path,
+					t_mode=t_mode,
+				)
+				run_output.write_line(
+					f"计算时间来源: {compute_time_path.resolve()} "
+					f"(requested_baseline={clos_baseline})"
+				)
 			topo.instance_time_mode = (
 				InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
 			)
@@ -2993,6 +3220,21 @@ def run_task_suite(
 				run_oxc_inter_frame_connection(topo)
 			else:
 				run_uniform_inter_frame_connection(topo)
+			if is_clos_source_run:
+				if clos_case is None:
+					raise RuntimeError(
+						f"failed to parse Clos source case {task_name!r}"
+					)
+				_, source_baseline, _ = clos_case
+				compute_time_path = write_clos_compute_times(
+					topo,
+					source_case=task_name,
+					clos_baseline=source_baseline,
+					t_mode=t_mode,
+				)
+				run_output.write_line(
+					f"计算时间已写入: {compute_time_path.resolve()}"
+				)
 			n_links = sum(
 				sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs()
 			)
@@ -3062,6 +3304,16 @@ def main() -> None:
 		),
 	)
 	parser.add_argument(
+		"--clos-baseline",
+		type=_parse_clos_baseline,
+		default="clos",
+		metavar="CLOS",
+		help=(
+			"计算时间来源: clos / clos2 / clos3 / ...;"
+			"指定 ClosN 用例不存在时回退到 clos"
+		),
+	)
+	parser.add_argument(
 		"--profile",
 		action="store_true",
 		help="采集各用例 wall clock 与 Topology 热点函数耗时,写入对应用例输出文件末尾",
@@ -3081,6 +3333,7 @@ def main() -> None:
 			task_name,
 			mode=args.mode,
 			t_mode=args.t_mode,
+			clos_baseline=args.clos_baseline,
 			profile=profile,
 		)
 
