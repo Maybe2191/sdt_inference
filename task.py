@@ -385,6 +385,7 @@ class InferenceTask:
 	ep_data_volume: float = 0.0
 	current_ttft: TTFTComponents = field(default_factory=TTFTComponents)
 	current_tbt: TBTComponents = field(default_factory=TBTComponents)
+	compute_time_s: float = 0.0
 
 	bandwidth_by_ordered_pool_pair: dict[
 		tuple[str, str], dict[tuple[int, int], float]
