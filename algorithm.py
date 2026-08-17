@@ -720,6 +720,7 @@ class Topology:
 	tasks: dict[str, InferenceTask] = field(default_factory=dict)
 	link_allocation_top_k: int = 10
 	instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
+	is_clos_source_run: bool = False
 	task_instance_time_s: dict[str, TaskInstanceTiming] = field(default_factory=dict)
 	switch_ports_to_cards: int = SWITCH_CARD_PORT_END
 	switch_oxc_ports: int = SWITCH_CARD_PORT_END
@@ -841,6 +842,32 @@ class Topology:
 			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
 			peer_times[task.name] = task.instance_time_s(ttft, tbt)
 		return peer_times
+
+	def _end_to_end_time_s(
+		self,
+		task: InferenceTask,
+		communication_time_s: float,
+	) -> float:
+		"""通信时间转为端到端时间:Clos 用 T_comm/α,其余用 T_comm+T_compute."""
+		if self.is_clos_source_run:
+			if ALPHA <= 0.0:
+				raise ValueError(f"ALPHA must be positive, got {ALPHA}")
+			return communication_time_s / ALPHA
+		return communication_time_s + task.compute_time_s
+
+	def _end_to_end_time_s_map(
+		self,
+		timings: Mapping[str, TaskInstanceTiming],
+	) -> dict[str, float]:
+		"""将通信 timing 映射转为端到端时间."""
+		times: dict[str, float] = {}
+		for name, timing in timings.items():
+			task = self.task_at(name)
+			if task is None:
+				times[name] = timing.instance_time_s
+				continue
+			times[name] = self._end_to_end_time_s(task, timing.instance_time_s)
+		return times
 
 	def _apply_directed_stage_bandwidth(
 		self,
@@ -1422,28 +1449,30 @@ class Topology:
 		self._commit_cluster_oxc_connections(oxc_assignments)
 		self._allocate_cluster_link_bandwidth(cluster)
 
-	@staticmethod
 	def _cluster_t_reduction_metrics(
+		self,
 		before_timings: Mapping[str, TaskInstanceTiming],
 		after_timings: Mapping[str, TaskInstanceTiming],
 	) -> tuple[float, int]:
 		"""
-		返回 (全局最大 instance_time 缩短量, 是否影响瓶颈实例).
+		返回 (全局最大通信时间缩短量, 是否影响瓶颈实例).
 
-		是否影响瓶颈:任一瓶颈实例 t 缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
+		瓶颈按端到端时间判断;缩短量仍取通信时间差.
+		是否影响瓶颈:任一瓶颈实例通信时间缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
 		"""
 		if not before_timings:
 			return 0.0, 0
-		before_times = task_instance_time_s_map(before_timings)
-		after_times = task_instance_time_s_map(after_timings)
-		max_t = max(before_times.values())
+		before_comm = task_instance_time_s_map(before_timings)
+		after_comm = task_instance_time_s_map(after_timings)
+		before_e2e = self._end_to_end_time_s_map(before_timings)
+		max_t = max(before_e2e.values())
 		bottleneck_names = frozenset(
-			name for name, t in before_times.items() if t == max_t
+			name for name, t in before_e2e.items() if t == max_t
 		)
 		max_reduction = 0.0
 		bottleneck_reduction = 0.0
-		for name, before_t in before_times.items():
-			reduction = before_t - after_times.get(name, 0.0)
+		for name, before_t in before_comm.items():
+			reduction = before_t - after_comm.get(name, 0.0)
 			max_reduction = max(max_reduction, reduction)
 			if name in bottleneck_names:
 				bottleneck_reduction = max(bottleneck_reduction, reduction)
@@ -1664,6 +1693,7 @@ class Topology:
 
 	def _compute_stage_unit_marginal_effect(
 		self,
+		task: InferenceTask,
 		unit_bandwidth: float,
 		baseline: TaskStageMarginalBaseline,
 		updated_nr: float,
@@ -1672,12 +1702,12 @@ class Topology:
 		current_max_instance_time_s: float,
 		peer_max_instance_time_s: float,
 	) -> tuple[float, float]:
-		"""使用候选本地结果和当前全局时间上下文计算 marginal effect."""
+		"""使用候选本地结果和当前全局端到端时间上下文计算 marginal effect."""
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			updated_t = current_max_instance_time_s
 		else:
 			updated_t = max(
-				updated_instance_time_s,
+				self._end_to_end_time_s(task, updated_instance_time_s),
 				peer_max_instance_time_s,
 			)
 			if not updated_satisfies_limits:
@@ -1914,7 +1944,7 @@ class Topology:
 			else None
 		)
 		peer_instance_time_s = (
-			task_instance_time_s_map(self.task_instance_time_s)
+			self._end_to_end_time_s_map(self.task_instance_time_s)
 			if self.instance_time_mode is not InstanceTimeMode.LIMIT
 			else None
 		)
@@ -2024,6 +2054,7 @@ class Topology:
 				):
 					effect, t_reduction_s = (
 						self._compute_stage_unit_marginal_effect(
+							info.task,
 							info.unit_bandwidth,
 							baseline,
 							updated_nr,
@@ -2109,7 +2140,10 @@ class Topology:
 			self.task_instance_time_s[task.name] = best_updated_timing
 			task_baselines.pop(task.name, None)
 			if peer_instance_time_s is not None:
-				peer_instance_time_s[task.name] = best_updated_timing.instance_time_s
+				peer_instance_time_s[task.name] = self._end_to_end_time_s(
+					task,
+					best_updated_timing.instance_time_s,
+				)
 			bottleneck_names = self._bottleneck_task_names()
 
 			saturated_edges = [
@@ -2210,7 +2244,12 @@ class Topology:
 			)
 			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
 				degraded_task_names.add(task.name)
-			instance_times.append((timing.instance_time_s, task.name))
+			instance_times.append(
+				(
+					self._end_to_end_time_s(task, timing.instance_time_s),
+					task.name,
+				)
+			)
 
 		instance_times_desc = tuple(
 			sorted(instance_times, key=lambda item: (-item[0], item[1]))
@@ -2264,7 +2303,8 @@ class Topology:
 			)
 			degraded_task_count += int(is_degraded) - int(was_degraded)
 			max_changed_instance_time_s = max(
-				max_changed_instance_time_s, timing.instance_time_s
+				max_changed_instance_time_s,
+				self._end_to_end_time_s(task, timing.instance_time_s),
 			)
 
 		max_unchanged_instance_time_s = 0.0
@@ -2501,12 +2541,16 @@ class Topology:
 		return False
 
 	def _bottleneck_task_names(self) -> frozenset[str]:
-		"""完成时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
-		times = task_instance_time_s_map(self.task_instance_time_s)
+		"""端到端时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
+		times: dict[str, float] = {}
 		for task in self.iter_tasks():
-			if task.name not in times:
+			timing = self.task_instance_time_s.get(task.name)
+			if timing is None:
 				timing = self._update_task_instance_time(task.name)
-				times[task.name] = timing.instance_time_s
+			times[task.name] = self._end_to_end_time_s(
+				task,
+				timing.instance_time_s,
+			)
 		if not times:
 			return frozenset()
 		max_t = max(times.values())
@@ -3270,6 +3314,7 @@ def run_task_suite(
 				topo.add_task(task)
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
+			topo.is_clos_source_run = is_clos_source_run
 			if not is_clos_source_run:
 				compute_source_case, compute_time_path = (
 					resolve_clos_compute_time_source(
