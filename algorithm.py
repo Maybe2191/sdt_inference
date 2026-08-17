@@ -719,6 +719,7 @@ class Topology:
 	tasks: dict[str, InferenceTask] = field(default_factory=dict)
 	link_allocation_top_k: int = 10
 	instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
+	is_clos_source_run: bool = False
 	task_instance_time_s: dict[str, TaskInstanceTiming] = field(default_factory=dict)
 	switch_ports_to_cards: int = SWITCH_CARD_PORT_END
 	switch_oxc_ports: int = SWITCH_CARD_PORT_END
@@ -840,6 +841,18 @@ class Topology:
 			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
 			peer_times[task.name] = task.instance_time_s(ttft, tbt)
 		return peer_times
+
+	def _end_to_end_time_s(
+		self,
+		task: InferenceTask,
+		communication_time_s: float,
+	) -> float:
+		"""通信时间转为端到端时间:Clos 用 T_comm/α,其余用 T_comm+T_compute."""
+		if self.is_clos_source_run:
+			if ALPHA <= 0.0:
+				raise ValueError(f"ALPHA must be positive, got {ALPHA}")
+			return communication_time_s / ALPHA
+		return communication_time_s + task.compute_time_s
 
 	def _apply_directed_stage_bandwidth(
 		self,
@@ -1421,28 +1434,36 @@ class Topology:
 		self._commit_cluster_oxc_connections(oxc_assignments)
 		self._allocate_cluster_link_bandwidth(cluster)
 
-	@staticmethod
 	def _cluster_t_reduction_metrics(
+		self,
 		before_timings: Mapping[str, TaskInstanceTiming],
 		after_timings: Mapping[str, TaskInstanceTiming],
 	) -> tuple[float, int]:
 		"""
-		返回 (全局最大 instance_time 缩短量, 是否影响瓶颈实例).
+		返回 (全局最大通信时间缩短量, 是否影响瓶颈实例).
 
-		是否影响瓶颈:任一瓶颈实例 t 缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
+		瓶颈按端到端时间判断;缩短量仍取通信时间差.
+		是否影响瓶颈:任一瓶颈实例通信时间缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
 		"""
 		if not before_timings:
 			return 0.0, 0
-		before_times = task_instance_time_s_map(before_timings)
-		after_times = task_instance_time_s_map(after_timings)
-		max_t = max(before_times.values())
+		before_comm = task_instance_time_s_map(before_timings)
+		after_comm = task_instance_time_s_map(after_timings)
+		before_e2e: dict[str, float] = {}
+		for name, comm_t in before_comm.items():
+			task = self.task_at(name)
+			if task is None:
+				before_e2e[name] = comm_t
+				continue
+			before_e2e[name] = self._end_to_end_time_s(task, comm_t)
+		max_t = max(before_e2e.values())
 		bottleneck_names = frozenset(
-			name for name, t in before_times.items() if t == max_t
+			name for name, t in before_e2e.items() if t == max_t
 		)
 		max_reduction = 0.0
 		bottleneck_reduction = 0.0
-		for name, before_t in before_times.items():
-			reduction = before_t - after_times.get(name, 0.0)
+		for name, before_t in before_comm.items():
+			reduction = before_t - after_comm.get(name, 0.0)
 			max_reduction = max(max_reduction, reduction)
 			if name in bottleneck_names:
 				bottleneck_reduction = max(bottleneck_reduction, reduction)
@@ -1663,13 +1684,14 @@ class Topology:
 
 	def _compute_stage_unit_marginal_effect(
 		self,
+		task: InferenceTask,
 		unit_bandwidth: float,
 		baseline: TaskStageMarginalBaseline,
 		updated_nr: float,
 		updated_instance_time_s: float,
 		updated_satisfies_limits: bool,
 	) -> tuple[float, float]:
-		"""使用当前实例自身的 t 计算带宽单元 marginal effect."""
+		"""使用当前实例端到端时间计算带宽单元 marginal effect."""
 		t_reduction_s = (
 			baseline.current_timing.instance_time_s - updated_instance_time_s
 		)
@@ -1680,8 +1702,11 @@ class Topology:
 			current_t = self._fixed_limit_instance_time_s()
 			updated_t = current_t
 		else:
-			current_t = baseline.current_timing.instance_time_s
-			updated_t = updated_instance_time_s
+			current_t = self._end_to_end_time_s(
+				task,
+				baseline.current_timing.instance_time_s,
+			)
+			updated_t = self._end_to_end_time_s(task, updated_instance_time_s)
 			if not updated_satisfies_limits:
 				updated_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 			if baseline.degrade_current_t:
@@ -1990,6 +2015,7 @@ class Topology:
 				if local_result_changed:
 					effect, t_reduction_s = (
 						self._compute_stage_unit_marginal_effect(
+							info.task,
 							info.unit_bandwidth,
 							baseline,
 							updated_nr,
@@ -2131,12 +2157,12 @@ class Topology:
 		task: InferenceTask,
 		timing: TaskInstanceTiming,
 	) -> float:
-		"""以单实例自身的 t 计算 sigmoid 调整后的理论有效 TPS."""
+		"""以单实例端到端时间计算 sigmoid 调整后的理论有效 TPS."""
 		nr = task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			t = self._fixed_limit_instance_time_s()
 		else:
-			t = timing.instance_time_s
+			t = self._end_to_end_time_s(task, timing.instance_time_s)
 			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
 				t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 		if t <= 0.0 or not math.isfinite(t):
@@ -2415,12 +2441,16 @@ class Topology:
 		return False
 
 	def _bottleneck_task_names(self) -> frozenset[str]:
-		"""完成时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
-		times = task_instance_time_s_map(self.task_instance_time_s)
+		"""端到端时间为 max(t) 的全部实例(任务)名;并列瓶颈均包含."""
+		times: dict[str, float] = {}
 		for task in self.iter_tasks():
-			if task.name not in times:
+			timing = self.task_instance_time_s.get(task.name)
+			if timing is None:
 				timing = self._update_task_instance_time(task.name)
-				times[task.name] = timing.instance_time_s
+			times[task.name] = self._end_to_end_time_s(
+				task,
+				timing.instance_time_s,
+			)
 		if not times:
 			return frozenset()
 		max_t = max(times.values())
@@ -3190,6 +3220,7 @@ def run_task_suite(
 				topo.add_task(task)
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
+			topo.is_clos_source_run = is_clos_source_run
 			if not is_clos_source_run:
 				compute_source_case, compute_time_path = (
 					resolve_clos_compute_time_source(
