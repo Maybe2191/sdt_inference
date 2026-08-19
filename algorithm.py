@@ -41,7 +41,7 @@ ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
 ALPHA = 0.1
 UR_RHO = 1.0
-UR_MU = 1.0
+UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_CASES_DIR = PROJECT_ROOT / "test_cases"
 CONTROL_CASE_SUFFIX_RE = re.compile(
@@ -874,16 +874,7 @@ class Topology:
 		base = nr / t
 		ttft_limit_s = task.ttft_limit_s
 		tbt_limit_s = task.tbt_limit_s
-		if (
-			ttft_limit_s is None
-			or tbt_limit_s is None
-			or ttft_s <= 0.0
-			or tbt_s <= 0.0
-			or not math.isfinite(ttft_s)
-			or not math.isfinite(tbt_s)
-			or not math.isfinite(ttft_limit_s)
-			or not math.isfinite(tbt_limit_s)
-		):
+		if (ttft_s <= ttft_limit_s and tbt_s <= tbt_limit_s):
 			return base
 		slack = min(ttft_limit_s / ttft_s, tbt_limit_s / tbt_s)
 		if slack < 0.0 or not math.isfinite(slack):
@@ -1447,9 +1438,9 @@ class Topology:
 				if oxc is None:
 					raise ValueError(f"unknown oxc_id {oxc_id} in cluster assignment")
 				oxc.add_link(fa, fb)
-				# self._write_run_output(
-				# 	f"connect oxc = {oxc_id} frame_a = {fa} frame_b = {fb}"
-				# )
+				self._write_run_output(
+					f"connect oxc = {oxc_id} frame_a = {fa} frame_b = {fb}"
+				)
 
 	def _allocate_cluster_link_bandwidth(
 		self, cluster: frozenset[tuple[int, int]]
