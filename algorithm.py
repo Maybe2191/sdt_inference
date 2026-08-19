@@ -40,6 +40,8 @@ SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
 ALPHA = 0.1
+UR_RHO = 1.0
+UR_MU = 1.0
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_CASES_DIR = PROJECT_ROOT / "test_cases"
 CONTROL_CASE_SUFFIX_RE = re.compile(
@@ -854,6 +856,40 @@ class Topology:
 			return communication_time_s / ALPHA
 		return communication_time_s + task.compute_time_s
 
+	def _compute_ur(
+		self,
+		task: InferenceTask,
+		nr: float,
+		t: float,
+		ttft_s: float,
+		tbt_s: float,
+	) -> float:
+		"""
+		Ur = (Nr/Tr) * (1 + ρ * min(TTFT_SLO/TTFT, TBT_SLO/TBT)^μ).
+
+		实际 TTFT/TBT 非正时不加余量项，退回 Nr/Tr.
+		"""
+		if t <= 0.0 or not math.isfinite(t) or not math.isfinite(nr):
+			return 0.0
+		base = nr / t
+		ttft_limit_s = task.ttft_limit_s
+		tbt_limit_s = task.tbt_limit_s
+		if (
+			ttft_limit_s is None
+			or tbt_limit_s is None
+			or ttft_s <= 0.0
+			or tbt_s <= 0.0
+			or not math.isfinite(ttft_s)
+			or not math.isfinite(tbt_s)
+			or not math.isfinite(ttft_limit_s)
+			or not math.isfinite(tbt_limit_s)
+		):
+			return base
+		slack = min(ttft_limit_s / ttft_s, tbt_limit_s / tbt_s)
+		if slack < 0.0 or not math.isfinite(slack):
+			return base
+		return base * (1.0 + UR_RHO * (slack ** UR_MU))
+
 	def _apply_directed_stage_bandwidth(
 		self,
 		task: InferenceTask,
@@ -1411,6 +1447,9 @@ class Topology:
 				if oxc is None:
 					raise ValueError(f"unknown oxc_id {oxc_id} in cluster assignment")
 				oxc.add_link(fa, fb)
+				# self._write_run_output(
+				# 	f"connect oxc = {oxc_id} frame_a = {fa} frame_b = {fb}"
+				# )
 
 	def _allocate_cluster_link_bandwidth(
 		self, cluster: frozenset[tuple[int, int]]
@@ -1504,8 +1543,9 @@ class Topology:
 		"""
 		模拟批次再分配一轮内部带宽单元.
 
-		返回 (单位链路带宽边际效益, 分配后的 task 快照,
+		返回 (批次边际效益 ΔTPS/δB, 分配后的 task 快照,
 		全局 max(t) 缩短量, 是否影响瓶颈实例).
+		δB = 链路条数 × 400.
 
 		task_snapshot / before_tps_state 由调用方在同一轮 while 内、
 		遍历 cluster 之前统一计算并传入.
@@ -1523,7 +1563,9 @@ class Topology:
 			task_state_after.instance_timings,
 		)
 		self._restore_task_state(task_snapshot)
-		marginal_benefit = after_tps - before_tps_state.effective_tps
+		marginal_benefit = (
+			(after_tps - before_tps_state.effective_tps) / (len(cluster) * 400.0)
+		)
 		return (
 			marginal_benefit,
 			task_state_after,
@@ -1655,7 +1697,7 @@ class Topology:
 		share_scale: float,
 		baseline: TaskStageMarginalBaseline,
 		unchanged_stage_latency_s: float,
-	) -> tuple[float, float, bool, float]:
+	) -> tuple[float, float, bool, float, float, float]:
 		"""计算不依赖全局/peer 最大时间的 stage 候选本地结果."""
 		updated_stage_latency_s = (
 			task.compute_stage_latency_after_bandwidth_change(
@@ -1669,6 +1711,8 @@ class Topology:
 			updated_nr,
 			updated_instance_time_s,
 			updated_satisfies_limits,
+			updated_ttft_s,
+			updated_tbt_s,
 		) = task.compute_metrics_after_stage_latency_change(
 			pool_od,
 			updated_stage_latency_s,
@@ -1680,6 +1724,8 @@ class Topology:
 			updated_instance_time_s,
 			updated_satisfies_limits,
 			updated_stage_latency_s,
+			updated_ttft_s,
+			updated_tbt_s,
 		)
 
 	def _compute_stage_unit_marginal_effect(
@@ -1690,6 +1736,8 @@ class Topology:
 		updated_nr: float,
 		updated_instance_time_s: float,
 		updated_satisfies_limits: bool,
+		updated_ttft_s: float,
+		updated_tbt_s: float,
 	) -> tuple[float, float]:
 		"""使用当前实例端到端时间计算带宽单元 marginal effect."""
 		t_reduction_s = (
@@ -1719,11 +1767,23 @@ class Topology:
 		):
 			return float("-inf"), t_reduction_s
 
-		current_marginal_benefit = baseline.current_nr / current_t
-		updated_marginal_benefit = updated_nr / updated_t
-		effect = (
-			updated_marginal_benefit - current_marginal_benefit
-		) / unit_bandwidth
+		current_ttft_s = baseline.current_timing.ttft.total_s()
+		current_tbt_s = baseline.current_timing.tbt.total_s(task.model_layers)
+		current_ur = self._compute_ur(
+			task,
+			baseline.current_nr,
+			current_t,
+			current_ttft_s,
+			current_tbt_s,
+		)
+		updated_ur = self._compute_ur(
+			task,
+			updated_nr,
+			updated_t,
+			updated_ttft_s,
+			updated_tbt_s,
+		)
+		effect = (updated_ur - current_ur) / unit_bandwidth
 		return effect, t_reduction_s
 
 	def _build_task_stage_marginal_baseline(
@@ -1997,6 +2057,8 @@ class Topology:
 						updated_instance_time_s,
 						updated_satisfies_limits,
 						updated_stage_latency_s,
+						updated_ttft_s,
+						updated_tbt_s,
 					) = self._compute_stage_candidate_local_result(
 						info.task,
 						pool_od,
@@ -2021,6 +2083,8 @@ class Topology:
 							updated_nr,
 							updated_instance_time_s,
 							updated_satisfies_limits,
+							updated_ttft_s,
+							updated_tbt_s,
 						)
 					)
 					evaluation = StageCandidateEvaluation(
@@ -2157,7 +2221,7 @@ class Topology:
 		task: InferenceTask,
 		timing: TaskInstanceTiming,
 	) -> float:
-		"""以单实例端到端时间计算 sigmoid 调整后的理论有效 TPS."""
+		"""以单实例端到端 Ur 计算 sigmoid 调整后的理论有效 TPS."""
 		nr = task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			t = self._fixed_limit_instance_time_s()
@@ -2165,9 +2229,13 @@ class Topology:
 			t = self._end_to_end_time_s(task, timing.instance_time_s)
 			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
 				t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
-		if t <= 0.0 or not math.isfinite(t):
-			return 0.0
-		return nr / t
+		return self._compute_ur(
+			task,
+			nr,
+			t,
+			timing.ttft.total_s(),
+			timing.tbt.total_s(task.model_layers),
+		)
 
 	def _build_theoretical_tps_state(
 		self,
@@ -3069,9 +3137,16 @@ def write_clos_compute_times(
 	clos_baseline: str,
 	t_mode: str,
 ) -> Path:
-	"""由 Clos 最终通信时间推导各实例计算时间并写入 JSON."""
+	"""
+	由 Clos 最终通信时间推导各实例计算时间并写入 JSON.
+
+	满足 SLO 的实例: T_compute = T_comm/α - T_comm.
+	不满足 SLO 的实例: 使用本用例达标实例中最小的 T_compute.
+	若没有任何实例达标则报错.
+	"""
 	output_path = resolve_compute_time_output_path(source_case, t_mode)
-	task_payload: dict[str, dict[str, float]] = {}
+	derived: list[tuple[InferenceTask, float, float, bool]] = []
+	satisfying_compute_times: list[float] = []
 	for task in topo.iter_tasks():
 		ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
 		communication_time_s = task.instance_time_s(ttft, tbt)
@@ -3086,6 +3161,22 @@ def write_clos_compute_times(
 				f"task {task.name!r} has invalid derived compute time "
 				f"{compute_time_s!r}"
 			)
+		satisfies = task._satisfies_slo_limits(ttft, tbt)
+		derived.append((task, communication_time_s, compute_time_s, satisfies))
+		if satisfies:
+			satisfying_compute_times.append(compute_time_s)
+
+	if not satisfying_compute_times:
+		raise ValueError(
+			f"Clos case {source_case!r} has no instance satisfying SLO; "
+			f"cannot derive fallback compute time"
+		)
+	fallback_compute_time_s = min(satisfying_compute_times)
+
+	task_payload: dict[str, dict[str, float]] = {}
+	for task, communication_time_s, compute_time_s, satisfies in derived:
+		if not satisfies:
+			compute_time_s = fallback_compute_time_s
 		task.compute_time_s = compute_time_s
 		task_payload[task.name] = {
 			"communication_time_s": communication_time_s,

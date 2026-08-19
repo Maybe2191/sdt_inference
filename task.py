@@ -693,8 +693,8 @@ class InferenceTask:
 		stage_latency_s: float,
 		current_ttft: TTFTComponents,
 		current_tbt: TBTComponents,
-	) -> tuple[float, float, bool]:
-		"""不创建分量对象，返回更新后的 (Nr, instance_time, 是否满足 SLO)."""
+	) -> tuple[float, float, bool, float, float]:
+		"""不创建分量对象，返回更新后的 (Nr, instance_time, 是否满足 SLO, ttft_s, tbt_s)."""
 		ttft_s = current_ttft.total_s()
 		tbt_s = current_tbt.total_s(self.model_layers)
 		if pool_od == (PoolKind.K, PoolKind.P):
@@ -710,7 +710,7 @@ class InferenceTask:
 			raise ValueError("output_tokens must be set")
 		instance_time_s = tbt_s * (self.output_tokens - 1) + ttft_s
 		satisfies_limits = self._satisfies_slo_seconds(ttft_s, tbt_s)
-		return nr, instance_time_s, satisfies_limits
+		return nr, instance_time_s, satisfies_limits, ttft_s, tbt_s
 
 	def refresh_current_ttft_tbt(
 		self,
