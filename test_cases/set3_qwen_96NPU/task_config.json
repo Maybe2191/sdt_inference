@@ -19,7 +19,7 @@
         {"pool": "P", "nodes": "0..63"},
         {"pool": "A", "nodes": "64..127"},
         {"pool": "F", "nodes": "128..191"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {
@@ -44,7 +44,7 @@
         {"pool": "P", "nodes": "288..351"},
         {"pool": "A", "nodes": "352..415"},
         {"pool": "F", "nodes": "416..479"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {

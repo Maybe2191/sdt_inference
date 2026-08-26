@@ -66,7 +66,7 @@
       "topK": 8,
       "model_layers": 58,
       "placements": [
-        {"pool": "P", "nodes": "448..511"},
+        {"pool": "P", "nodes": "448..479"},
         {"pool": "A", "nodes": "256..351"},
         {"pool": "F", "nodes": "352..383"},
         {"pool": "K", "nodes": "512..575"}

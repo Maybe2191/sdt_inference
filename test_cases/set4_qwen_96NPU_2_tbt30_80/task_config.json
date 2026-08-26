@@ -16,7 +16,7 @@
         {"pool": "P", "nodes": "0..15"},
         {"pool": "A", "nodes": "16..23"},
         {"pool": "F", "nodes": "24..31"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {
@@ -38,7 +38,7 @@
         {"pool": "P", "nodes": "32..47"},
         {"pool": "A", "nodes": "48..55"},
         {"pool": "F", "nodes": "56..63"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {
@@ -60,7 +60,7 @@
         {"pool": "P", "nodes": "96..111"},
         {"pool": "A", "nodes": "112..119"},
         {"pool": "F", "nodes": "120..127"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {
@@ -82,7 +82,7 @@
         {"pool": "P", "nodes": "128..143"},
         {"pool": "A", "nodes": "144..151"},
         {"pool": "F", "nodes": "152..159"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {

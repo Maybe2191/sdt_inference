@@ -1,6 +1,6 @@
 {
   "topology": {
-    "num_frames": 7,
+    "num_frames": 5,
     "cards_per_frame": 64,
     "convergence_ratio": "1:1"
   },
@@ -14,9 +14,9 @@
       "batch_size": 32,
       "placements": [
         {"pool": "P", "nodes": "0..63"},
-        {"pool": "A", "nodes": "64..127"},
-        {"pool": "F", "nodes": "128..191"},
-        {"pool": "K", "nodes": "192..255"}
+        {"pool": "A", "nodes": "64..95"},
+        {"pool": "F", "nodes": "96..127"},
+        {"pool": "K", "nodes": "128..191"}
       ],
       "data_volume": {
         "model": {
@@ -35,10 +35,10 @@
       "output_tokens": 1000,
       "batch_size": 32,
       "placements": [
-        {"pool": "P", "nodes": "256..319"},
-        {"pool": "A", "nodes": "320..383"},
-        {"pool": "F", "nodes": "384..447"},
-        {"pool": "K", "nodes": "192..255"}
+        {"pool": "P", "nodes": "192..255"},
+        {"pool": "A", "nodes": "256..287"},
+        {"pool": "F", "nodes": "288..319"},
+        {"pool": "K", "nodes": "128..191"}
       ],
       "data_volume": {
         "model": {

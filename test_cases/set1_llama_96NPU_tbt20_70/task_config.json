@@ -16,7 +16,7 @@
         {"pool": "P", "nodes": "0..63"},
         {"pool": "A", "nodes": "96..127"},
         {"pool": "F", "nodes": "128..159"},
-        {"pool": "K", "nodes": "192..287"}
+        {"pool": "K", "nodes": "192..255"}
       ],
       "data_volume": {
         "model": {
