@@ -1,6 +1,6 @@
 {
   "topology": {
-    "num_frames": 4,
+    "num_frames": 3,
     "cards_per_frame": 64,
     "convergence_ratio": "1:1"
   },
@@ -14,9 +14,9 @@
       "batch_size": 32,
       "placements": [
         {"pool": "P", "nodes": "0..63"},
-        {"pool": "A", "nodes": "64..127"},
-        {"pool": "F", "nodes": "128..191"},
-        {"pool": "K", "nodes": "192..255"}
+        {"pool": "A", "nodes": "64..95"},
+        {"pool": "F", "nodes": "96..127"},
+        {"pool": "K", "nodes": "128..191"}
       ],
       "data_volume": {
         "model": {
