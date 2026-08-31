@@ -4,6 +4,9 @@
 # Generated topology files
 /test_cases/set*/topology_links_frames*_cards*.txt
 
+# Generated RDMA traffic files
+/test_cases/set*/rdma_operate*.txt
+
 # Generated Clos compute-time baselines
 /test_cases/set*/compute_time_*.json
 
