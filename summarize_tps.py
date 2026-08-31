@@ -67,11 +67,12 @@ def describe_case_directory(case_dir: Path) -> tuple[CaseDescriptor, ...]:
 	clos_match = CLOS_SUFFIX_RE.fullmatch(base_name)
 	if clos_match is not None:
 		clos_index = clos_match.group("clos_index")
-		topology = "clos" if clos_index is None else f"clos{clos_index}"
+		if clos_index is not None:
+			return ()
 		return (
 			CaseDescriptor(
 				logical_case=clos_match.group("logical_case"),
-				topology=topology,
+				topology="clos",
 				variant=variant,
 				config_path=case_dir / "task_config.json",
 				output_path=case_dir / "algorithm_output_oxc_actual.txt",

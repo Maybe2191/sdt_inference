@@ -40,7 +40,7 @@ SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
 ALPHA = 0.1
-UR_RHO = 1.0
+UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_CASES_DIR = PROJECT_ROOT / "test_cases"
@@ -148,6 +148,7 @@ def compute_ep_data_volume_gb(
 	topK: int,
 	batch_size: int,
 	a_pool_card_count: int,
+	input_token: int,
 ) -> float:
 	"""
 	F→A EP 集合通信数据量(Gb).
@@ -158,7 +159,7 @@ def compute_ep_data_volume_gb(
 	if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
 		return 0.0
 	_BITS_PER_GB = 10 ** 9
-	total_bytes = batch_size * H * topK * 2 * a_pool_card_count * 0.2 * 2
+	total_bytes = batch_size * H * topK * input_token * 0.2 * 2
 	return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -382,6 +383,7 @@ def build_task_from_entry(
 			topK=int(task_cfg["topK"]),  # type: ignore[arg-type]
 			batch_size=batch_size,
 			a_pool_card_count=_a_pool_card_count(pool_to_nodes),
+			input_token=input_tokens
 		)
 
 	return InferenceTask.from_mapping(
@@ -872,14 +874,35 @@ class Topology:
 		if t <= 0.0 or not math.isfinite(t) or not math.isfinite(nr):
 			return 0.0
 		base = nr / t
-		ttft_limit_s = task.ttft_limit_s
-		tbt_limit_s = task.tbt_limit_s
-		if (ttft_s <= ttft_limit_s and tbt_s <= tbt_limit_s):
+		if (
+			ttft_s <= 0.0
+			or tbt_s <= 0.0
+			or not math.isfinite(ttft_s)
+			or not math.isfinite(tbt_s)
+		):
 			return base
-		slack = min(ttft_limit_s / ttft_s, tbt_limit_s / tbt_s)
-		if slack < 0.0 or not math.isfinite(slack):
+		progress = min(
+			1.0,
+			task.ttft_limit_s / ttft_s,
+			task.tbt_limit_s / tbt_s,
+		)
+		if progress < 0.0 or not math.isfinite(progress):
 			return base
-		return base * (1.0 + UR_RHO * (slack ** UR_MU))
+		decode_steps = max(0, task.output_tokens - 1)
+		slo_communication_s = (
+			task.ttft_limit_s + decode_steps * task.tbt_limit_s
+		)
+		if slo_communication_s <= 0.0 or not math.isfinite(slo_communication_s):
+			return base
+		reference_tps = (
+			task.batch_size * task.output_tokens / slo_communication_s
+		)
+		return (
+			base
+			+ UR_RHO
+			* reference_tps
+			* (progress ** UR_MU)
+		)
 
 	def _apply_directed_stage_bandwidth(
 		self,
@@ -2797,7 +2820,7 @@ class Topology:
 		有效 TPS = 各实例有效 TPS 之和.
 
 		每个满足门限的实例 tokens = batch_size × output_tokens;
-		通信时间 = ttft + (output_tokens - 1) × tbt(秒);
+		通信时间 = ttft + tbt + t_FA × L × (output_tokens - 2);
 		端到端时间 = 通信时间 + Clos 推导的计算时间.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
@@ -2821,8 +2844,9 @@ class Topology:
 			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
 			ttft_s = ttft.total_s()
 			tbt_s = tbt.total_s(task.model_layers)
-			decode_steps = max(0, task.output_tokens - 1)
-			communication_time_s = ttft_s + decode_steps * tbt_s
+			communication_time_s = task.communication_time_s(
+				ttft_s, tbt_s, tbt.fa_s
+			)
 			instance_time_s = communication_time_s + task.compute_time_s
 
 			satisfies = (
@@ -3047,8 +3071,8 @@ def format_task_bandwidth_allocation_lines(task: InferenceTask) -> list[str]:
 	"""单任务最终带宽:按 TTFT/TBT 阶段、有序池对、框→框边输出."""
 	lines: list[str] = [f"  task {task.name!r}:"]
 	for phase_name, pool_pairs in (
-		("TTFT", TTFT_STAGE_POOL_PAIRS),
-		("TBT", TBT_STAGE_POOL_PAIRS),
+			("TTFT", TTFT_STAGE_POOL_PAIRS),
+			("TBT", TBT_STAGE_POOL_PAIRS),
 	):
 		phase_lines: list[str] = []
 		for pool_od in pool_pairs:

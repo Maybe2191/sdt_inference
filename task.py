@@ -706,9 +706,10 @@ class InferenceTask:
 		elif pool_od == (PoolKind.F, PoolKind.A):
 			tbt_s = current_tbt.ka_s + stage_latency_s * self.model_layers
 		nr = self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
-		if self.output_tokens is None:
-			raise ValueError("output_tokens must be set")
-		instance_time_s = tbt_s * (self.output_tokens - 1) + ttft_s
+		fa_s = current_tbt.fa_s
+		if pool_od == (PoolKind.F, PoolKind.A):
+			fa_s = stage_latency_s
+		instance_time_s = self.communication_time_s(ttft_s, tbt_s, fa_s)
 		satisfies_limits = self._satisfies_slo_seconds(ttft_s, tbt_s)
 		return nr, instance_time_s, satisfies_limits, ttft_s, tbt_s
 
@@ -729,19 +730,34 @@ class InferenceTask:
 		self.current_tbt = tbt
 		return ttft, tbt
 
+	def communication_time_s(
+		self,
+		ttft_s: float,
+		tbt_s: float,
+		fa_s: float
+	) -> float:
+		if self.output_tokens is None:
+			raise ValueError("output_tokens must be set")
+		if self.model_layers is None:
+			raise ValueError("model_layers must be set")
+		return (
+			ttft_s
+			+ tbt_s
+			+ fa_s * self.model_layers * (self.output_tokens - 2)
+		)
+
 	def instance_time_s(
 		self,
 		ttft: TTFTComponents | None = None,
 		tbt: TBTComponents | None = None,
 	) -> float:
-		"""单实例时间: tbt × (output_tokens - 1) + ttft(秒)."""
-		if self.output_tokens is None:
-			raise ValueError("output_tokens must be set")
+		"""单实例通信时间: TTFT + TBT + t_FA × L × (output_tokens - 2)."""
 		ttft_c = self.current_ttft if ttft is None else ttft
 		tbt_c = self.current_tbt if tbt is None else tbt
-		return (
-			tbt_c.total_s(self.model_layers) * (self.output_tokens - 1)
-			+ ttft_c.total_s()
+		return self.communication_time_s(
+			ttft_c.total_s(),
+			tbt_c.total_s(self.model_layers),
+			tbt_c.fa_s
 		)
 
 	def _satisfies_slo_limits(self, ttft: TTFTComponents, tbt: TBTComponents) -> bool:
