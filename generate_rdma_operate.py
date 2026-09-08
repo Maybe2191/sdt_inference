@@ -19,11 +19,27 @@ from algorithm import (
 )
 from task import InferenceTask, PoolKind
 
-
 RDMA_HEADER = "stat rdma operate:"
 PHASE_HEADER = "phase:0"
-BITS_PER_GB = 10**9
+BITS_PER_GB = 10 ** 9
 BITS_PER_BYTE = 8
+
+KP = "K->P"
+KA = "K->A"
+AF = "A->F"
+PA = "P->A"
+PK = "P->K"
+
+Flow = tuple[int, int, int, int]
+PriorityByFramePair = Mapping[tuple[int, int], int]
+
+DIRECTION_POOL_PAIRS: dict[str, tuple[str, str]] = {
+	KP: (PoolKind.K, PoolKind.P),
+	KA: (PoolKind.K, PoolKind.A),
+	AF: (PoolKind.A, PoolKind.F),
+	PA: (PoolKind.P, PoolKind.A),
+	PK: (PoolKind.P, PoolKind.K),
+}
 
 
 def _pool_nodes(task: InferenceTask, pool_id: str) -> tuple[int, ...]:
@@ -66,35 +82,42 @@ def _direction_flows(
 	src_pool: str,
 	dst_pool: str,
 	total_bytes: float,
-) -> list[tuple[int, int, int]]:
+	priority_by_frame_pair: PriorityByFramePair,
+) -> list[Flow]:
 	src_nodes = _pool_nodes(task, src_pool)
 	dst_nodes = _pool_nodes(task, dst_pool)
 	pair_count = len(src_nodes) * len(dst_nodes)
 	msg_len = _message_length(total_bytes, pair_count)
-	return [
-		(src_node, dst_node, msg_len)
-		for src_node, dst_node in _inter_frame_pairs(
-			src_nodes,
-			dst_nodes,
-			cards_per_frame=task.cards_per_frame,
+	flows: list[Flow] = []
+	for src_node, dst_node in _inter_frame_pairs(
+		src_nodes,
+		dst_nodes,
+		cards_per_frame=task.cards_per_frame,
+	):
+		frame_pair = (
+			src_node // task.cards_per_frame,
+			dst_node // task.cards_per_frame,
 		)
-	]
+		flows.append(
+			(src_node, dst_node, priority_by_frame_pair[frame_pair], msg_len)
+		)
+	return flows
 
 
 def _write_phase(
 	output: TextIO,
-	flows: Sequence[tuple[int, int, int]],
+	flows: Sequence[Flow],
 	rng: random.Random,
 ) -> None:
 	shuffled_flows = list(flows)
 	rng.shuffle(shuffled_flows)
 	output.write(f"{PHASE_HEADER}\n")
-	for src_node, dst_node, msg_len in shuffled_flows:
+	for src_node, dst_node, priority, msg_len in shuffled_flows:
 		output.write(
 			"Type:rdma_send, "
 			f"src_node:{src_node}, src_port:0, "
 			f"dst_node:{dst_node}, dst_port:0, "
-			f"priority:0, msg_len:{msg_len}\n"
+			f"priority:{priority}, msg_len:{int(msg_len/100)}\n"
 		)
 
 
@@ -124,6 +147,52 @@ def _rdma_output_filename(model_index: int) -> str:
 	return f"rdma_operate{suffix}.txt"
 
 
+def _inter_frame_frame_pairs(
+	task: InferenceTask,
+	direction: str,
+) -> tuple[tuple[int, int], ...]:
+	src_pool, dst_pool = DIRECTION_POOL_PAIRS[direction]
+	src_nodes = _pool_nodes(task, src_pool)
+	dst_nodes = _pool_nodes(task, dst_pool)
+	return tuple(
+		sorted(
+			{
+				(
+					src_node // task.cards_per_frame,
+					dst_node // task.cards_per_frame,
+				)
+				for src_node, dst_node in _inter_frame_pairs(
+				src_nodes,
+				dst_nodes,
+				cards_per_frame=task.cards_per_frame,
+			)
+			}
+		)
+	)
+
+
+def _assign_priorities(
+	tasks: Sequence[InferenceTask],
+) -> tuple[dict[str, dict[tuple[int, int], int]], ...]:
+	"""Assign one global priority to each model/direction/frame-pair flow."""
+	plans: list[dict[str, dict[tuple[int, int], int]]] = [
+		{} for _ in tasks
+	]
+	next_priority = 0
+
+	# Preserve the agreed set2_qwen_96NPU order; reverse P->K traffic follows
+	# all bandwidth-bearing directions from the Clos result.
+	for directions in ((KP, KA, AF, PA), (PK,)):
+		for model_index, task in enumerate(tasks):
+			for direction in directions:
+				for frame_pair in _inter_frame_frame_pairs(task, direction):
+					plans[model_index].setdefault(direction, {})[
+						frame_pair
+					] = next_priority
+					next_priority += 1
+	return tuple(plans)
+
+
 def _write_model_traffic(
 	task: InferenceTask,
 	task_cfg: Mapping[str, object],
@@ -131,21 +200,38 @@ def _write_model_traffic(
 	*,
 	rng: random.Random,
 	af_phase_limit: int | None,
+	priority_by_direction: Mapping[str, PriorityByFramePair],
 ) -> None:
 	ttft_bytes = _bytes_from_gb(task.ttft_data_volume)
 	tbt_bytes = _bytes_from_gb(task.tbt_data_volume)
 
 	kp_flows = _direction_flows(
-		task, PoolKind.K, PoolKind.P, ttft_bytes * 0.9
+		task,
+		PoolKind.K,
+		PoolKind.P,
+		ttft_bytes * 0.9,
+		priority_by_direction.get(KP, {}),
 	)
 	pk_flows = _direction_flows(
-		task, PoolKind.P, PoolKind.K, ttft_bytes
+		task,
+		PoolKind.P,
+		PoolKind.K,
+		ttft_bytes,
+		priority_by_direction.get(PK, {}),
 	)
 	pa_flows = _direction_flows(
-		task, PoolKind.P, PoolKind.A, ttft_bytes * 0.94
+		task,
+		PoolKind.P,
+		PoolKind.A,
+		ttft_bytes * 0.94,
+		priority_by_direction.get(PA, {}),
 	)
 	ka_flows = _direction_flows(
-		task, PoolKind.K, PoolKind.A, tbt_bytes * 0.06
+		task,
+		PoolKind.K,
+		PoolKind.A,
+		tbt_bytes * 0.06,
+		priority_by_direction.get(KA, {}),
 	)
 
 	a_nodes = _pool_nodes(task, PoolKind.A)
@@ -157,7 +243,7 @@ def _write_model_traffic(
 	)
 
 	af_phase_count = 0
-	af_flows: list[tuple[int, int, int]] = []
+	af_flows: list[Flow] = []
 	if af_inter_frame_pairs:
 		model_layers = _require_positive_int(
 			task_cfg, "model_layers", task_name=task.name
@@ -168,15 +254,13 @@ def _write_model_traffic(
 		_require_positive_int(task_cfg, "H", task_name=task.name)
 		_require_positive_int(task_cfg, "topK", task_name=task.name)
 
-		af_pair_count = len(a_nodes) * len(f_nodes)
-		af_msg_len = _message_length(
+		af_flows = _direction_flows(
+			task,
+			PoolKind.A,
+			PoolKind.F,
 			_bytes_from_gb(task.ep_data_volume),
-			af_pair_count,
+			priority_by_direction[AF],
 		)
-		af_flows = [
-			(src_node, dst_node, af_msg_len)
-			for src_node, dst_node in af_inter_frame_pairs
-		]
 		af_phase_count = model_layers * (output_tokens - 1)
 		if af_phase_limit is not None:
 			af_phase_count = min(af_phase_count, af_phase_limit)
@@ -220,13 +304,21 @@ def generate_rdma_files(
 	if not destination.is_dir():
 		raise NotADirectoryError(f"output directory not found: {destination}")
 
-	rng = random.Random(seed)
-	output_paths: list[Path] = []
-	for model_index, task_cfg in enumerate(iter_task_entries(config)):
-		task = build_task_from_entry(
+	task_entries = tuple(iter_task_entries(config))
+	tasks = tuple(
+		build_task_from_entry(
 			task_cfg,
 			cards_per_frame=cards_per_frame,
 		)
+		for task_cfg in task_entries
+	)
+	priority_plans = _assign_priorities(tasks)
+
+	rng = random.Random(seed)
+	output_paths: list[Path] = []
+	for model_index, (task_cfg, task, priority_plan) in enumerate(
+		zip(task_entries, tasks, priority_plans, strict=True)
+	):
 		output_path = destination / _rdma_output_filename(model_index)
 		_write_model_traffic(
 			task,
@@ -234,6 +326,7 @@ def generate_rdma_files(
 			output_path,
 			rng=rng,
 			af_phase_limit=af_phase_limit,
+			priority_by_direction=priority_plan,
 		)
 		output_paths.append(output_path)
 	return tuple(output_paths)
