@@ -52,36 +52,88 @@ class PoolKind:
 	F = "F"
 
 
-# TTFT / TBT 各阶段:有序池对 → 在对应阶段数据量上的分配比例
-TTFT_STAGE_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
-	(PoolKind.K, PoolKind.P): 0.9,
-	(PoolKind.P, PoolKind.A): 0.94,
+@dataclass(frozen=True)
+class StageDataVolumeRatios:
+	"""单套阶段数据量比例;PK 仅供打流使用,不参与算法时延."""
+
+	kp: float
+	pk: float
+	pa: float
+	ka: float
+
+
+DEFAULT_DATA_VOLUME_SCHEME = "legacy"
+STAGE_DATA_VOLUME_SCHEMES: dict[str, StageDataVolumeRatios] = {
+	"legacy": StageDataVolumeRatios(kp=0.9, pk=1.0, pa=0.94, ka=0.06),
+	"scheme1": StageDataVolumeRatios(
+		kp=0.9 * 0.04,
+		pk=0.1 * 0.04,
+		pa=1.0,
+		ka=0.0,
+	),
+	"scheme2": StageDataVolumeRatios(
+		kp=0.9 * 0.04,
+		pk=0.1 * 0.04,
+		pa=0.1 + 0.9 * 0.96,
+		ka=0.04 * 0.9,
+	),
 }
-TBT_STAGE_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
-	(PoolKind.K, PoolKind.A): 0.06,
-	(PoolKind.A, PoolKind.F): 0.0,
-	(PoolKind.F, PoolKind.A): 1.0,
-}
+DATA_VOLUME_SCHEME_CHOICES: tuple[str, ...] = tuple(STAGE_DATA_VOLUME_SCHEMES)
+
+
+def get_stage_data_volume_ratios(
+	data_volume_scheme: str,
+) -> StageDataVolumeRatios:
+	"""按名称取得阶段数据量方案."""
+	try:
+		return STAGE_DATA_VOLUME_SCHEMES[data_volume_scheme]
+	except KeyError as exc:
+		raise ValueError(
+			f"unknown data volume scheme {data_volume_scheme!r}; "
+			f"expected one of {DATA_VOLUME_SCHEME_CHOICES}"
+		) from exc
+
+
+def stage_data_volume_ratio(
+	pool_od: tuple[str, str],
+	*,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
+) -> float:
+	"""取得有序池对的比例;PK 可供打流脚本查询."""
+	ratios = get_stage_data_volume_ratios(data_volume_scheme)
+	if pool_od == (PoolKind.K, PoolKind.P):
+		return ratios.kp
+	if pool_od == (PoolKind.P, PoolKind.K):
+		return ratios.pk
+	if pool_od == (PoolKind.P, PoolKind.A):
+		return ratios.pa
+	if pool_od == (PoolKind.K, PoolKind.A):
+		return ratios.ka
+	if pool_od == (PoolKind.A, PoolKind.F):
+		return 0.0
+	if pool_od == (PoolKind.F, PoolKind.A):
+		return 1.0
+	raise KeyError(f"unknown ordered pool pair {pool_od!r}")
+
+
+# 算法忽略 P→K;该方向只保留在 STAGE_DATA_VOLUME_SCHEMES 中供打流使用.
+TTFT_STAGE_POOL_PAIRS: tuple[tuple[str, str], ...] = (
+	(PoolKind.K, PoolKind.P),
+	(PoolKind.P, PoolKind.A),
+)
+TBT_STAGE_POOL_PAIRS: tuple[tuple[str, str], ...] = (
+	(PoolKind.K, PoolKind.A),
+	(PoolKind.A, PoolKind.F),
+	(PoolKind.F, PoolKind.A),
+)
 
 # TBT 阶段中基准数据量来自 EP 集合通信(非 tbt_data_volume)
 TBT_EP_STAGE_POOL_PAIRS: frozenset[tuple[str, str]] = frozenset(
 	{(PoolKind.F, PoolKind.A)}
 )
 
-ORDERED_DATA_VOLUME_RATIOS: dict[tuple[str, str], float] = {
-	**TTFT_STAGE_DATA_VOLUME_RATIOS,
-	**TBT_STAGE_DATA_VOLUME_RATIOS,
-}
-
 DEFAULT_ALLOWED_ORDERED_CONN_POOL_PAIRS: frozenset[tuple[str, str]] = frozenset(
-	ORDERED_DATA_VOLUME_RATIOS.keys()
-)
-
-TTFT_STAGE_POOL_PAIRS: tuple[tuple[str, str], ...] = tuple(
-	TTFT_STAGE_DATA_VOLUME_RATIOS.keys()
-)
-TBT_STAGE_POOL_PAIRS: tuple[tuple[str, str], ...] = tuple(
-	TBT_STAGE_DATA_VOLUME_RATIOS.keys()
+	(*TTFT_STAGE_POOL_PAIRS, *TBT_STAGE_POOL_PAIRS)
 )
 
 
@@ -91,14 +143,19 @@ def _stage_data_volume_for_pool_pair(
 	ttft_data_volume: float,
 	tbt_data_volume: float,
 	ep_data_volume: float = 0.0,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 ) -> float:
 	"""按阶段取基准数据量 × 该有序池对的比例."""
-	if pool_od in TTFT_STAGE_DATA_VOLUME_RATIOS:
-		return ttft_data_volume * TTFT_STAGE_DATA_VOLUME_RATIOS[pool_od]
+	ratio = stage_data_volume_ratio(
+		pool_od,
+		data_volume_scheme=data_volume_scheme,
+	)
+	if pool_od in TTFT_STAGE_POOL_PAIRS:
+		return ttft_data_volume * ratio
 	if pool_od in TBT_EP_STAGE_POOL_PAIRS:
-		return ep_data_volume * TBT_STAGE_DATA_VOLUME_RATIOS[pool_od]
-	if pool_od in TBT_STAGE_DATA_VOLUME_RATIOS:
-		return tbt_data_volume * TBT_STAGE_DATA_VOLUME_RATIOS[pool_od]
+		return ep_data_volume * ratio
+	if pool_od in TBT_STAGE_POOL_PAIRS:
+		return tbt_data_volume * ratio
 	raise KeyError(f"unknown ordered pool pair {pool_od!r}")
 
 
@@ -383,6 +440,7 @@ class InferenceTask:
 	ttft_data_volume: float = 0.0
 	tbt_data_volume: float = 0.0
 	ep_data_volume: float = 0.0
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME
 	current_ttft: TTFTComponents = field(default_factory=TTFTComponents)
 	current_tbt: TBTComponents = field(default_factory=TBTComponents)
 	compute_time_s: float = 0.0
@@ -398,6 +456,7 @@ class InferenceTask:
 	] = field(default_factory=dict)
 
 	def __post_init__(self) -> None:
+		get_stage_data_volume_ratios(self.data_volume_scheme)
 		if self.model_layers is None:
 			self.model_layers = 1
 		elif self.model_layers <= 0:
@@ -445,6 +504,7 @@ class InferenceTask:
 					ttft_data_volume=self.ttft_data_volume,
 					tbt_data_volume=self.tbt_data_volume,
 					ep_data_volume=self.ep_data_volume,
+					data_volume_scheme=self.data_volume_scheme,
 				)
 				for (fa, fb), w in weights.items():
 					if fa == fb:
@@ -564,7 +624,7 @@ class InferenceTask:
 		)
 
 	def _allowed_ordered_conn_pool_pairs(self) -> frozenset[tuple[str, str]]:
-		"""与 ORDERED_DATA_VOLUME_RATIOS 的 key 一致(固定,不可配置)."""
+		"""返回算法参与计算的固定有序池对(P→K 除外)."""
 		return DEFAULT_ALLOWED_ORDERED_CONN_POOL_PAIRS
 
 	def compute_ttft_tbt(
@@ -1138,6 +1198,7 @@ class InferenceTask:
 		ttft_data_volume: float = 0.0,
 		tbt_data_volume: float = 0.0,
 		ep_data_volume: float = 0.0,
+		data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 		current_ttft: TTFTComponents | None = None,
 		current_tbt: TBTComponents | None = None,
 	) -> InferenceTask:
@@ -1158,6 +1219,7 @@ class InferenceTask:
 			ttft_data_volume,
 			tbt_data_volume,
 			ep_data_volume,
+			data_volume_scheme,
 			current_ttft if current_ttft is not None else TTFTComponents(),
 			current_tbt if current_tbt is not None else TBTComponents(),
 		)

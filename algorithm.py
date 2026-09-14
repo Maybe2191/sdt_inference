@@ -21,6 +21,8 @@ from typing import Iterator, Mapping, Sequence
 
 from switch import ConnInfo, DEFAULT_SWITCH_BANDWIDTH, OXC, Switch
 from task import (
+	DATA_VOLUME_SCHEME_CHOICES,
+	DEFAULT_DATA_VOLUME_SCHEME,
 	DEFAULT_FRAME_NODE_MODULUS,
 	DEFAULT_SLO_T_DEGRADATION_FACTOR,
 	InferenceTask,
@@ -351,6 +353,7 @@ def build_task_from_entry(
 	task_cfg: Mapping[str, object],
 	*,
 	cards_per_frame: int = DEFAULT_FRAME_NODE_MODULUS,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 ) -> InferenceTask:
 	"""从 tasks 数组中的单条配置构建 InferenceTask."""
 	model_cfg = task_cfg["data_volume"]["model"]  # type: ignore[index]
@@ -403,6 +406,7 @@ def build_task_from_entry(
 		ttft_data_volume=ttft_data_volume,
 		tbt_data_volume=tbt_data_volume,
 		ep_data_volume=ep_data_volume,
+		data_volume_scheme=data_volume_scheme,
 	)
 
 
@@ -3292,6 +3296,7 @@ def run_task_suite(
 	t_mode: str,
 	clos_baseline: str = "clos",
 	profile: bool = False,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 ) -> Path:
 	"""读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
 	from contextlib import nullcontext
@@ -3320,9 +3325,14 @@ def run_task_suite(
 			topo.run_output = run_output  # 这是浅拷贝，两个变量指向同一个 AlgorithmRunOutput 对象，也就是说它们最终写入同一个文件
 
 			run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
+			run_output.write_line(f"数据量方案: {data_volume_scheme}")
 
 			for entry in iter_task_entries(config):
-				task = build_task_from_entry(entry, cards_per_frame=cards_per_frame)
+				task = build_task_from_entry(
+					entry,
+					cards_per_frame=cards_per_frame,
+					data_volume_scheme=data_volume_scheme,
+				)
 				topo.add_task(task)
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
@@ -3451,6 +3461,12 @@ def main() -> None:
 		),
 	)
 	parser.add_argument(
+		"--data-volume-scheme",
+		choices=DATA_VOLUME_SCHEME_CHOICES,
+		default=DEFAULT_DATA_VOLUME_SCHEME,
+		help="阶段数据量比例方案;默认 legacy 保持原有比例",
+	)
+	parser.add_argument(
 		"--profile",
 		action="store_true",
 		help="采集各用例 wall clock 与 Topology 热点函数耗时,写入对应用例输出文件末尾",
@@ -3472,6 +3488,7 @@ def main() -> None:
 			t_mode=args.t_mode,
 			clos_baseline=args.clos_baseline,
 			profile=profile,
+			data_volume_scheme=args.data_volume_scheme,
 		)
 
 

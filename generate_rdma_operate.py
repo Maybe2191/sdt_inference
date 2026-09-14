@@ -17,7 +17,13 @@ from algorithm import (
 	parse_task_names,
 	resolve_task_config_path,
 )
-from task import InferenceTask, PoolKind
+from task import (
+	DATA_VOLUME_SCHEME_CHOICES,
+	DEFAULT_DATA_VOLUME_SCHEME,
+	InferenceTask,
+	PoolKind,
+	stage_data_volume_ratio,
+)
 
 RDMA_HEADER = "stat rdma operate:"
 PHASE_HEADER = "phase:0"
@@ -84,6 +90,8 @@ def _direction_flows(
 	total_bytes: float,
 	priority_by_frame_pair: PriorityByFramePair,
 ) -> list[Flow]:
+	if total_bytes <= 0.0:
+		return []
 	src_nodes = _pool_nodes(task, src_pool)
 	dst_nodes = _pool_nodes(task, dst_pool)
 	pair_count = len(src_nodes) * len(dst_nodes)
@@ -185,6 +193,15 @@ def _assign_priorities(
 	for directions in ((KP, KA, AF, PA), (PK,)):
 		for model_index, task in enumerate(tasks):
 			for direction in directions:
+				if (
+					direction != AF
+					and stage_data_volume_ratio(
+						DIRECTION_POOL_PAIRS[direction],
+						data_volume_scheme=task.data_volume_scheme,
+					)
+					<= 0.0
+				):
+					continue
 				for frame_pair in _inter_frame_frame_pairs(task, direction):
 					plans[model_index].setdefault(direction, {})[
 						frame_pair
@@ -209,28 +226,44 @@ def _write_model_traffic(
 		task,
 		PoolKind.K,
 		PoolKind.P,
-		ttft_bytes * 0.9,
+		ttft_bytes
+		* stage_data_volume_ratio(
+			(PoolKind.K, PoolKind.P),
+			data_volume_scheme=task.data_volume_scheme,
+		),
 		priority_by_direction.get(KP, {}),
 	)
 	pk_flows = _direction_flows(
 		task,
 		PoolKind.P,
 		PoolKind.K,
-		ttft_bytes,
+		ttft_bytes
+		* stage_data_volume_ratio(
+			(PoolKind.P, PoolKind.K),
+			data_volume_scheme=task.data_volume_scheme,
+		),
 		priority_by_direction.get(PK, {}),
 	)
 	pa_flows = _direction_flows(
 		task,
 		PoolKind.P,
 		PoolKind.A,
-		ttft_bytes * 0.94,
+		ttft_bytes
+		* stage_data_volume_ratio(
+			(PoolKind.P, PoolKind.A),
+			data_volume_scheme=task.data_volume_scheme,
+		),
 		priority_by_direction.get(PA, {}),
 	)
 	ka_flows = _direction_flows(
 		task,
 		PoolKind.K,
 		PoolKind.A,
-		tbt_bytes * 0.06,
+		tbt_bytes
+		* stage_data_volume_ratio(
+			(PoolKind.K, PoolKind.A),
+			data_volume_scheme=task.data_volume_scheme,
+		),
 		priority_by_direction.get(KA, {}),
 	)
 
@@ -281,6 +314,7 @@ def generate_rdma_files(
 	seed: int,
 	af_phase_limit: int | None = None,
 	output_dir: Path | None = None,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 ) -> tuple[Path, ...]:
 	"""Generate one ``rdma_operate*.txt`` file per model in a config."""
 	if not config_path.is_file():
@@ -309,6 +343,7 @@ def generate_rdma_files(
 		build_task_from_entry(
 			task_cfg,
 			cards_per_frame=cards_per_frame,
+			data_volume_scheme=data_volume_scheme,
 		)
 		for task_cfg in task_entries
 	)
@@ -337,12 +372,14 @@ def generate_task_suite(
 	*,
 	seed: int,
 	af_phase_limit: int | None = None,
+	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 ) -> tuple[Path, ...]:
 	"""Generate traffic files in ``test_cases/<task_name>``."""
 	return generate_rdma_files(
 		resolve_task_config_path(task_name),
 		seed=seed,
 		af_phase_limit=af_phase_limit,
+		data_volume_scheme=data_volume_scheme,
 	)
 
 
@@ -374,6 +411,12 @@ def main() -> None:
 			"omit to use model_layers * (output_tokens - 1)"
 		),
 	)
+	parser.add_argument(
+		"--data-volume-scheme",
+		choices=DATA_VOLUME_SCHEME_CHOICES,
+		default=DEFAULT_DATA_VOLUME_SCHEME,
+		help="stage data-volume ratio scheme; defaults to legacy",
+	)
 	args = parser.parse_args()
 
 	for task_name in parse_task_names(args.task_name):
@@ -381,6 +424,7 @@ def main() -> None:
 			task_name,
 			seed=args.seed,
 			af_phase_limit=args.af_phase_limit,
+			data_volume_scheme=args.data_volume_scheme,
 		):
 			print(output_path.resolve())
 
