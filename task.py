@@ -858,8 +858,10 @@ class InferenceTask:
 			raise ValueError("ttft_limit_s and tbt_limit_s must be set")
 		if self.output_tokens is None or self.batch_size is None:
 			raise ValueError("output_tokens and batch_size must be set")
-		if tbt_s <= 0.0:
-			raise ValueError(f"TBT must be positive, got {tbt_s}")
+		if ttft_s < 0.0:
+			raise ValueError(f"TTFT must be non-negative, got {ttft_s}")
+		if tbt_s < 0.0:
+			raise ValueError(f"TBT must be non-negative, got {tbt_s}")
 		sigmoid_ttft = (
 			1.0
 			if ttft_s <= self.ttft_limit_s

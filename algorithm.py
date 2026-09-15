@@ -161,7 +161,7 @@ def compute_ep_data_volume_gb(
 	if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
 		return 0.0
 	_BITS_PER_GB = 10 ** 9
-	total_bytes = batch_size * H * topK * input_token * 0.2 * 2
+	total_bytes = batch_size * H * topK * 0.2 * 2
 	return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -873,23 +873,26 @@ class Topology:
 		"""
 		Ur = (Nr/Tr) * (1 + ρ * min(TTFT_SLO/TTFT, TBT_SLO/TBT)^μ).
 
-		实际 TTFT/TBT 非正时不加余量项，退回 Nr/Tr.
+		TTFT/TBT 为 0 时该项天然满足 SLO,不进入 min;为负或不合法时不加余量项.
 		"""
 		if t <= 0.0 or not math.isfinite(t) or not math.isfinite(nr):
 			return 0.0
 		base = nr / t
 		if (
-			ttft_s <= 0.0
-			or tbt_s <= 0.0
+			ttft_s < 0.0
+			or tbt_s < 0.0
 			or not math.isfinite(ttft_s)
 			or not math.isfinite(tbt_s)
 		):
 			return base
-		progress = min(
-			1.0,
-			task.ttft_limit_s / ttft_s,
-			task.tbt_limit_s / tbt_s,
-		)
+		progress_terms: list[float] = []
+		if ttft_s > 0.0:
+			progress_terms.append(task.ttft_limit_s / ttft_s)
+		if tbt_s > 0.0:
+			progress_terms.append(task.tbt_limit_s / tbt_s)
+		if not progress_terms:
+			return base
+		progress = min(progress_terms)
 		if progress < 0.0 or not math.isfinite(progress):
 			return base
 		decode_steps = max(0, task.output_tokens - 1)
@@ -3211,7 +3214,7 @@ def write_clos_compute_times(
 	if not satisfying_compute_times:
 		if output_path.is_file():
 			output_path.unlink()
-		topo._write_run_output(
+		print(
 			f"警告: Clos 用例 {source_case!r} 没有任何实例满足 SLO，"
 			"有效 TPS 将记为 0；未生成 compute-time 文件，"
 			"后续 OXC/Uniform 运行必须跳过该逻辑用例。"
