@@ -415,7 +415,10 @@ def main() -> None:
 		"--data-volume-scheme",
 		choices=DATA_VOLUME_SCHEME_CHOICES,
 		default=DEFAULT_DATA_VOLUME_SCHEME,
-		help="stage data-volume ratio scheme; defaults to legacy",
+		help=(
+			"traffic scheme: legacy, scheme1 (no KA), "
+			"scheme2 (KA in TBT), scheme3 (KA in TTFT); defaults to legacy"
+		),
 	)
 	args = parser.parse_args()
 

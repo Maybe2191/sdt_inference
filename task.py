@@ -60,9 +60,16 @@ class StageDataVolumeRatios:
 	pk: float
 	pa: float
 	ka: float
+	ka_in_ttft: bool = False
 
 
 DEFAULT_DATA_VOLUME_SCHEME = "legacy"
+_SCHEME2_RATIOS = dict(
+	kp=0.9 * 0.04,
+	pk=0.1 * 0.04,
+	pa=0.1 + 0.9 * 0.96,
+	ka=0.04 * 0.9,
+)
 STAGE_DATA_VOLUME_SCHEMES: dict[str, StageDataVolumeRatios] = {
 	"legacy": StageDataVolumeRatios(kp=0.9, pk=1.0, pa=0.94, ka=0.06),
 	"scheme1": StageDataVolumeRatios(
@@ -71,12 +78,8 @@ STAGE_DATA_VOLUME_SCHEMES: dict[str, StageDataVolumeRatios] = {
 		pa=1.0,
 		ka=0.0,
 	),
-	"scheme2": StageDataVolumeRatios(
-		kp=0.9 * 0.04,
-		pk=0.1 * 0.04,
-		pa=0.1 + 0.9 * 0.96,
-		ka=0.04 * 0.9,
-	),
+	"scheme2": StageDataVolumeRatios(**_SCHEME2_RATIOS),
+	"scheme3": StageDataVolumeRatios(**_SCHEME2_RATIOS, ka_in_ttft=True),
 }
 DATA_VOLUME_SCHEME_CHOICES: tuple[str, ...] = tuple(STAGE_DATA_VOLUME_SCHEMES)
 
@@ -92,6 +95,11 @@ def get_stage_data_volume_ratios(
 			f"unknown data volume scheme {data_volume_scheme!r}; "
 			f"expected one of {DATA_VOLUME_SCHEME_CHOICES}"
 		) from exc
+
+
+def scheme_places_ka_in_ttft(data_volume_scheme: str) -> bool:
+	"""KA 是否计入 TTFT;否则计入 TBT."""
+	return get_stage_data_volume_ratios(data_volume_scheme).ka_in_ttft
 
 
 def stage_data_volume_ratio(
@@ -277,14 +285,18 @@ def _latency_add_serial(serial_s: float, parallel_s: float) -> float:
 
 @dataclass
 class TTFTComponents:
-	"""当前 TTFT 分解(秒):有序池对 KP,PK,PA 各自耗时."""
+	"""当前 TTFT 分解(秒):KP、PA,以及归属 TTFT 时的 KA."""
 
 	kp_s: float = 0.0
 	pa_s: float = 0.0
+	ka_s: float = 0.0
 
 	def total_s(self) -> float:
-		"""TTFT = kp_s + max(pk_s, pa_s)(秒);含 +inf 时总时为 +inf."""
-		return _latency_add_serial(self.kp_s, self.pa_s)
+		"""TTFT = kp_s + pa_s + ka_s(秒);含 +inf 时总时为 +inf."""
+		return _latency_add_serial(
+			_latency_add_serial(self.kp_s, self.pa_s),
+			self.ka_s,
+		)
 
 
 @dataclass
@@ -296,7 +308,7 @@ class TBTComponents:
 	fa_s: float = 0.0
 
 	def total_s(self, model_layers: int) -> float:
-		"""TBT = ka_s + fa_s × model_layers(秒);不含 af_s."""
+		"""TBT = ka_s + fa_s × model_layers(秒);KA 计入 TTFT 时 ka_s 为 0."""
 		if model_layers <= 0:
 			raise ValueError(f"model_layers must be positive, got {model_layers}")
 		return _latency_add_serial(self.ka_s, self.fa_s * model_layers)
@@ -390,14 +402,15 @@ def compute_ttft_tbt_from_bandwidth(
 	bandwidth_by_ordered_pool_pair: Mapping[
 		tuple[str, str], Mapping[tuple[int, int], float]
 	],
+	*,
+	ka_in_ttft: bool = False,
 ) -> tuple[TTFTComponents, TBTComponents]:
 	"""
 	由流量表与带宽表计算 TTFT / TBT 分解(秒).
 
-	TTFT 含 K→P,P→K,P→A 三阶段;TBT 含 K→A、A→F、F→A 三阶段.各阶段为对应有序池对下
-	所有框→框流的 max(data_volume / bandwidth).总 TTFT 见 TTFTComponents.total_s():
-	kp_s + max(pk_s, pa_s);总 TBT 见 TBTComponents.total_s(model_layers):
-	ka_s + fa_s × model_layers(不含 af_s).
+	各阶段为对应有序池对下所有框→框流的 max(data_volume / bandwidth).
+	KA 计入 TTFT 时: TTFT = KP+PA+KA, TBT = AF×L;
+	否则: TTFT = KP+PA, TBT = KA+AF×L.
 	"""
 	ttft_lat = {
 		od: _stage_latency_s(
@@ -411,13 +424,15 @@ def compute_ttft_tbt_from_bandwidth(
 		)
 		for od in TBT_STAGE_POOL_PAIRS
 	}
+	ka_s = tbt_lat[(PoolKind.K, PoolKind.A)]
 	return (
 		TTFTComponents(
 			kp_s=ttft_lat[(PoolKind.K, PoolKind.P)],
 			pa_s=ttft_lat[(PoolKind.P, PoolKind.A)],
+			ka_s=ka_s if ka_in_ttft else 0.0,
 		),
 		TBTComponents(
-			ka_s=tbt_lat[(PoolKind.K, PoolKind.A)],
+			ka_s=0.0 if ka_in_ttft else ka_s,
 			af_s=tbt_lat[(PoolKind.A, PoolKind.F)],
 			fa_s=tbt_lat[(PoolKind.F, PoolKind.A)],
 		),
@@ -637,6 +652,7 @@ class InferenceTask:
 		return compute_ttft_tbt_from_bandwidth(
 			self.data_volume_by_ordered_pool_pair,
 			bandwidth_by_ordered_pool_pair,
+			ka_in_ttft=self._ka_in_ttft(),
 		)
 
 	def compute_stage_latency_excluding_edges(
@@ -700,8 +716,12 @@ class InferenceTask:
 			unchanged_latency_s,
 		)
 
-	@staticmethod
+	def _ka_in_ttft(self) -> bool:
+		"""当前方案是否将 KA 计入 TTFT."""
+		return scheme_places_ka_in_ttft(self.data_volume_scheme)
+
 	def ttft_tbt_after_stage_latency_change(
+		self,
 		pool_od: tuple[str, str],
 		stage_latency_s: float,
 		current_ttft: TTFTComponents,
@@ -710,15 +730,32 @@ class InferenceTask:
 		"""用单个 stage latency 构造更新后的 TTFT/TBT 分量."""
 		if pool_od == (PoolKind.K, PoolKind.P):
 			return (
-				TTFTComponents(kp_s=stage_latency_s, pa_s=current_ttft.pa_s),
+				TTFTComponents(
+					kp_s=stage_latency_s,
+					pa_s=current_ttft.pa_s,
+					ka_s=current_ttft.ka_s,
+				),
 				current_tbt,
 			)
 		if pool_od == (PoolKind.P, PoolKind.A):
 			return (
-				TTFTComponents(kp_s=current_ttft.kp_s, pa_s=stage_latency_s),
+				TTFTComponents(
+					kp_s=current_ttft.kp_s,
+					pa_s=stage_latency_s,
+					ka_s=current_ttft.ka_s,
+				),
 				current_tbt,
 			)
 		if pool_od == (PoolKind.K, PoolKind.A):
+			if self._ka_in_ttft():
+				return (
+					TTFTComponents(
+						kp_s=current_ttft.kp_s,
+						pa_s=current_ttft.pa_s,
+						ka_s=stage_latency_s,
+					),
+					current_tbt,
+				)
 			return (
 				current_ttft,
 				TBTComponents(
@@ -758,13 +795,36 @@ class InferenceTask:
 		ttft_s = current_ttft.total_s()
 		tbt_s = current_tbt.total_s(self.model_layers)
 		if pool_od == (PoolKind.K, PoolKind.P):
-			ttft_s = stage_latency_s + current_ttft.pa_s
+			ttft_s = TTFTComponents(
+				kp_s=stage_latency_s,
+				pa_s=current_ttft.pa_s,
+				ka_s=current_ttft.ka_s,
+			).total_s()
 		elif pool_od == (PoolKind.P, PoolKind.A):
-			ttft_s = current_ttft.kp_s + stage_latency_s
+			ttft_s = TTFTComponents(
+				kp_s=current_ttft.kp_s,
+				pa_s=stage_latency_s,
+				ka_s=current_ttft.ka_s,
+			).total_s()
 		elif pool_od == (PoolKind.K, PoolKind.A):
-			tbt_s = stage_latency_s + current_tbt.fa_s * self.model_layers
+			if self._ka_in_ttft():
+				ttft_s = TTFTComponents(
+					kp_s=current_ttft.kp_s,
+					pa_s=current_ttft.pa_s,
+					ka_s=stage_latency_s,
+				).total_s()
+			else:
+				tbt_s = TBTComponents(
+					ka_s=stage_latency_s,
+					af_s=current_tbt.af_s,
+					fa_s=current_tbt.fa_s,
+				).total_s(self.model_layers)
 		elif pool_od == (PoolKind.F, PoolKind.A):
-			tbt_s = current_tbt.ka_s + stage_latency_s * self.model_layers
+			tbt_s = TBTComponents(
+				ka_s=current_tbt.ka_s,
+				af_s=current_tbt.af_s,
+				fa_s=stage_latency_s,
+			).total_s(self.model_layers)
 		nr = self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
 		fa_s = current_tbt.fa_s
 		if pool_od == (PoolKind.F, PoolKind.A):
@@ -796,6 +856,11 @@ class InferenceTask:
 		tbt_s: float,
 		fa_s: float
 	) -> float:
+		"""
+		通信时间 = KP+PA+KA + AF×L×(output_tokens-1).
+
+		在两种切分下都等价于 TTFT + TBT + AF×L×(output_tokens-2).
+		"""
 		if self.output_tokens is None:
 			raise ValueError("output_tokens must be set")
 		if self.model_layers is None:
@@ -811,7 +876,7 @@ class InferenceTask:
 		ttft: TTFTComponents | None = None,
 		tbt: TBTComponents | None = None,
 	) -> float:
-		"""单实例通信时间: TTFT + TBT + t_FA × L × (output_tokens - 2)."""
+		"""单实例通信时间: KP+PA+KA + AF×L×(output_tokens-1)."""
 		ttft_c = self.current_ttft if ttft is None else ttft
 		tbt_c = self.current_tbt if tbt is None else tbt
 		return self.communication_time_s(

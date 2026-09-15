@@ -3495,7 +3495,10 @@ def main() -> None:
 		"--data-volume-scheme",
 		choices=DATA_VOLUME_SCHEME_CHOICES,
 		default=DEFAULT_DATA_VOLUME_SCHEME,
-		help="阶段数据量比例方案;默认 legacy 保持原有比例",
+		help=(
+			"传输方式: legacy 保持原比例; scheme1 无 KA; "
+			"scheme2 的 KA 计入 TBT; scheme3 与 scheme2 同数据量但 KA 计入 TTFT"
+		),
 	)
 	parser.add_argument(
 		"--profile",
