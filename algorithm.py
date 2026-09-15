@@ -3155,19 +3155,23 @@ def write_clos_compute_times(
 	source_case: str,
 	clos_baseline: str,
 	t_mode: str,
-) -> Path:
+) -> Path | None:
 	"""
 	由 Clos 最终通信时间推导各实例计算时间并写入 JSON.
 
 	满足 SLO 的实例: T_compute = T_comm/α - T_comm.
 	不满足 SLO 的实例: 使用本用例达标实例中最小的 T_compute.
-	若没有任何实例达标则报错.
+	若没有任何实例达标则不生成计算时间文件,记录未达标详情并返回 None.
 	"""
 	output_path = resolve_compute_time_output_path(source_case, t_mode)
-	derived: list[tuple[InferenceTask, float, float, bool]] = []
+	derived: list[
+		tuple[InferenceTask, float, float, bool, float, float]
+	] = []
 	satisfying_compute_times: list[float] = []
 	for task in topo.iter_tasks():
 		ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+		ttft_s = ttft.total_s()
+		tbt_s = tbt.total_s(task.model_layers)
 		communication_time_s = task.instance_time_s(ttft, tbt)
 		if communication_time_s <= 0.0 or not math.isfinite(communication_time_s):
 			raise ValueError(
@@ -3181,19 +3185,42 @@ def write_clos_compute_times(
 				f"{compute_time_s!r}"
 			)
 		satisfies = task._satisfies_slo_limits(ttft, tbt)
-		derived.append((task, communication_time_s, compute_time_s, satisfies))
+		derived.append(
+			(
+				task,
+				communication_time_s,
+				compute_time_s,
+				satisfies,
+				ttft_s,
+				tbt_s,
+			)
+		)
 		if satisfies:
 			satisfying_compute_times.append(compute_time_s)
 
+	unsatisfied = [entry for entry in derived if not entry[3]]
+	if unsatisfied:
+		topo._write_run_output("Clos 未满足 SLO 的实例:")
+		for task, _, _, _, ttft_s, tbt_s in unsatisfied:
+			topo._write_run_output(
+				f"  task {task.name!r}: "
+				f"ttft={ttft_s:.6g}s (limit={task.ttft_limit_s:.6g}s), "
+				f"tbt={tbt_s:.6g}s (limit={task.tbt_limit_s:.6g}s)"
+			)
+
 	if not satisfying_compute_times:
-		raise ValueError(
-			f"Clos case {source_case!r} has no instance satisfying SLO; "
-			f"cannot derive fallback compute time"
+		if output_path.is_file():
+			output_path.unlink()
+		topo._write_run_output(
+			f"警告: Clos 用例 {source_case!r} 没有任何实例满足 SLO，"
+			"有效 TPS 将记为 0；未生成 compute-time 文件，"
+			"后续 OXC/Uniform 运行必须跳过该逻辑用例。"
 		)
+		return None
 	fallback_compute_time_s = min(satisfying_compute_times)
 
 	task_payload: dict[str, dict[str, float]] = {}
-	for task, communication_time_s, compute_time_s, satisfies in derived:
+	for task, communication_time_s, compute_time_s, satisfies, _, _ in derived:
 		if not satisfies:
 			compute_time_s = fallback_compute_time_s
 		task.compute_time_s = compute_time_s
@@ -3379,9 +3406,10 @@ def run_task_suite(
 					clos_baseline=source_baseline,
 					t_mode=t_mode,
 				)
-				run_output.write_line(
-					f"计算时间已写入: {compute_time_path.resolve()}"
-				)
+				if compute_time_path is not None:
+					run_output.write_line(
+						f"计算时间已写入: {compute_time_path.resolve()}"
+					)
 			n_links = sum(
 				sum(1 for _ in oxc.iter_internal_links()) for oxc in topo.iter_oxcs()
 			)
