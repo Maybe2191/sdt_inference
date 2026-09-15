@@ -140,7 +140,7 @@ def compute_stage_data_volumes_from_model(
 		/ _BITS_PER_GB
 	)
 	ttft_data_volume = kv_gb * input_tokens * batch_size * 0.2
-	tbt_data_volume = kv_gb * 2048 * batch_size * 0.2
+	tbt_data_volume = ttft_data_volume
 	return ttft_data_volume, tbt_data_volume
 
 
