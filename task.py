@@ -458,7 +458,8 @@ class InferenceTask:
 	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME
 	current_ttft: TTFTComponents = field(default_factory=TTFTComponents)
 	current_tbt: TBTComponents = field(default_factory=TBTComponents)
-	compute_time_s: float = 0.0
+	ttft_compute_time_s: float = 0.0
+	tbt_compute_time_s: float = 0.0
 
 	bandwidth_by_ordered_pool_pair: dict[
 		tuple[str, str], dict[tuple[int, int], float]
@@ -825,13 +826,32 @@ class InferenceTask:
 				af_s=current_tbt.af_s,
 				fa_s=stage_latency_s,
 			).total_s(self.model_layers)
-		nr = self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
 		fa_s = current_tbt.fa_s
 		if pool_od == (PoolKind.F, PoolKind.A):
 			fa_s = stage_latency_s
-		instance_time_s = self.communication_time_s(ttft_s, tbt_s, fa_s)
-		satisfies_limits = self._satisfies_slo_seconds(ttft_s, tbt_s)
-		return nr, instance_time_s, satisfies_limits, ttft_s, tbt_s
+		instance_time_s = (
+			self.communication_time_s(ttft_s, tbt_s, fa_s)
+			+ self.total_compute_time_s()
+		)
+		ttft_end_to_end_s, tbt_end_to_end_s = self.stage_completion_times_s(
+			ttft_s,
+			tbt_s,
+		)
+		nr = self.compute_slo_adjusted_tokens_from_seconds(
+			ttft_end_to_end_s,
+			tbt_end_to_end_s,
+		)
+		satisfies_limits = self._satisfies_slo_seconds(
+			ttft_end_to_end_s,
+			tbt_end_to_end_s,
+		)
+		return (
+			nr,
+			instance_time_s,
+			satisfies_limits,
+			ttft_end_to_end_s,
+			tbt_end_to_end_s,
+		)
 
 	def refresh_current_ttft_tbt(
 		self,
@@ -871,6 +891,38 @@ class InferenceTask:
 			+ fa_s * self.model_layers * (self.output_tokens - 2)
 		)
 
+	def decode_steps(self) -> int:
+		"""首 token 之后的 TBT 次数."""
+		if self.output_tokens is None:
+			raise ValueError("output_tokens must be set")
+		return max(0, self.output_tokens - 1)
+
+	def total_compute_time_s(self) -> float:
+		"""整段实例计算时间: TTFT 计算 + 每 token TBT 计算."""
+		return (
+			self.ttft_compute_time_s
+			+ self.tbt_compute_time_s * self.decode_steps()
+		)
+
+	def completion_time_s(
+		self,
+		ttft: TTFTComponents | None = None,
+		tbt: TBTComponents | None = None,
+	) -> float:
+		"""OXC/Uniform 端到端完成时间: 通信时间 + 分阶段计算时间."""
+		return self.instance_time_s(ttft, tbt) + self.total_compute_time_s()
+
+	def stage_completion_times_s(
+		self,
+		ttft_comm_s: float,
+		tbt_comm_s: float,
+	) -> tuple[float, float]:
+		"""OXC/Uniform 用于 SLO 的 TTFT/TBT 端到端阶段时间."""
+		return (
+			ttft_comm_s + self.ttft_compute_time_s,
+			tbt_comm_s + self.tbt_compute_time_s,
+		)
+
 	def instance_time_s(
 		self,
 		ttft: TTFTComponents | None = None,
@@ -887,9 +939,13 @@ class InferenceTask:
 
 	def _satisfies_slo_limits(self, ttft: TTFTComponents, tbt: TBTComponents) -> bool:
 		"""本用例 ttft/tbt 是否同时满足 TTFT/TBT 门限."""
-		return self._satisfies_slo_seconds(
+		ttft_s, tbt_s = self.stage_completion_times_s(
 			ttft.total_s(),
 			tbt.total_s(self.model_layers),
+		)
+		return self._satisfies_slo_seconds(
+			ttft_s,
+			tbt_s,
 		)
 
 	def _satisfies_slo_seconds(self, ttft_s: float, tbt_s: float) -> bool:
@@ -909,8 +965,10 @@ class InferenceTask:
 		tbt: TBTComponents,
 	) -> float:
 		"""计算理论有效 TPS 的分子 Nr，不涉及全局 instance time."""
-		ttft_s = ttft.total_s()
-		tbt_s = tbt.total_s(self.model_layers)
+		ttft_s, tbt_s = self.stage_completion_times_s(
+			ttft.total_s(),
+			tbt.total_s(self.model_layers),
+		)
 		return self.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s)
 
 	def compute_slo_adjusted_tokens_from_seconds(
@@ -991,7 +1049,7 @@ class InferenceTask:
 				next_ttft, next_tbt
 			):
 				t *= slo_t_degradation_factor
-		return nr, t, self.instance_time_s(next_ttft, next_tbt)
+		return nr, t, self.completion_time_s(next_ttft, next_tbt)
 
 	def _max_instance_time_s_for_marginal_benefit(
 		self,
@@ -1000,7 +1058,7 @@ class InferenceTask:
 		task_instance_time_s: Mapping[str, float],
 	) -> float:
 		"""本用例用给定 ttft/tbt,其余用例用 task_instance_time_s,取 max(t)."""
-		max_t = self.instance_time_s(ttft, tbt)
+		max_t = self.completion_time_s(ttft, tbt)
 		for name, peer_t in task_instance_time_s.items():
 			if name == self.name:
 				continue
@@ -1025,7 +1083,7 @@ class InferenceTask:
 		if instance_time_mode is InstanceTimeMode.ACTUAL:
 			times = dict(task_instance_time_s or {})
 			ttft, tbt = self.compute_ttft_tbt(bandwidth_by_ordered_pool_pair)
-			times[self.name] = self.instance_time_s(ttft, tbt)
+			times[self.name] = self.completion_time_s(ttft, tbt)
 			kwargs["task_instance_time_s"] = times
 		return kwargs
 
@@ -1268,6 +1326,8 @@ class InferenceTask:
 		data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 		current_ttft: TTFTComponents | None = None,
 		current_tbt: TBTComponents | None = None,
+		ttft_compute_time_s: float = 0.0,
+		tbt_compute_time_s: float = 0.0,
 	) -> InferenceTask:
 		placements = tuple(
 			PoolPlacement.from_sequence(pid, nodes)
@@ -1289,6 +1349,8 @@ class InferenceTask:
 			data_volume_scheme,
 			current_ttft if current_ttft is not None else TTFTComponents(),
 			current_tbt if current_tbt is not None else TBTComponents(),
+			ttft_compute_time_s,
+			tbt_compute_time_s,
 		)
 
 

@@ -29,7 +29,9 @@ from task import (
 	InstanceTimeMode,
 	PoolKind,
 	TBT_STAGE_POOL_PAIRS,
+	TBTComponents,
 	TTFT_STAGE_POOL_PAIRS,
+	TTFTComponents,
 	TaskInstanceTiming,
 	instance_timing_from_ttft_tbt,
 	max_limit_instance_time_s,
@@ -41,7 +43,8 @@ BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
-ALPHA = 0.1
+ALPHA_TTFT = 0.1
+ALPHA_TBT = 0.1
 UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -393,12 +396,8 @@ def build_task_from_entry(
 		str(task_cfg["name"]),
 		pool_to_nodes,
 		cards_per_frame=cards_per_frame,
-		ttft_limit_s=(
-			float(task_cfg["ttft_limit_s"]) * ALPHA  # type: ignore[arg-type]
-		),
-		tbt_limit_s=(
-			float(task_cfg["tbt_limit_s"]) * ALPHA  # type: ignore[arg-type]
-		),
+		ttft_limit_s=float(task_cfg["ttft_limit_s"]),  # type: ignore[arg-type]
+		tbt_limit_s=float(task_cfg["tbt_limit_s"]),  # type: ignore[arg-type]
 		input_tokens=input_tokens,
 		output_tokens=output_tokens,
 		batch_size=batch_size,
@@ -703,6 +702,22 @@ class EffectiveTpsResult:
 
 
 @dataclass(frozen=True)
+class ClosComputeTimeDerivation:
+	"""单任务由 Clos 通信时间反推的分阶段计算时间."""
+
+	task: InferenceTask
+	communication_time_s: float
+	ttft_comm_s: float
+	tbt_comm_s: float
+	ttft_compute_time_s: float
+	tbt_compute_time_s: float
+	total_compute_time_s: float
+	satisfies_slo: bool
+	ttft_end_to_end_s: float
+	tbt_end_to_end_s: float
+
+
+@dataclass(frozen=True)
 class TheoreticalTpsState:
 	"""可供 cluster 模拟增量更新的理论 TPS 状态."""
 
@@ -854,13 +869,75 @@ class Topology:
 		self,
 		task: InferenceTask,
 		communication_time_s: float,
+		ttft_comm_s: float,
 	) -> float:
-		"""通信时间转为端到端时间:Clos 用 T_comm/α,其余用 T_comm+T_compute."""
+		"""通信时间转为端到端完成时间."""
 		if self.is_clos_source_run:
-			if ALPHA <= 0.0:
-				raise ValueError(f"ALPHA must be positive, got {ALPHA}")
-			return communication_time_s / ALPHA
-		return communication_time_s + task.compute_time_s
+			if ALPHA_TTFT <= 0.0 or ALPHA_TBT <= 0.0:
+				raise ValueError(
+					"ALPHA_TTFT and ALPHA_TBT must be positive, got "
+					f"{ALPHA_TTFT}, {ALPHA_TBT}"
+				)
+			tbt_total_comm_s = communication_time_s - ttft_comm_s
+			return (
+				ttft_comm_s / ALPHA_TTFT
+				+ tbt_total_comm_s / ALPHA_TBT
+			)
+		return communication_time_s + task.total_compute_time_s()
+
+	def _stage_end_to_end_times_s(
+		self,
+		task: InferenceTask,
+		ttft_comm_s: float,
+		tbt_comm_s: float,
+	) -> tuple[float, float]:
+		"""将阶段通信时间转换为用于 SLO 的阶段端到端时间."""
+		if self.is_clos_source_run:
+			if ALPHA_TTFT <= 0.0 or ALPHA_TBT <= 0.0:
+				raise ValueError(
+					"ALPHA_TTFT and ALPHA_TBT must be positive, got "
+					f"{ALPHA_TTFT}, {ALPHA_TBT}"
+				)
+			return (
+				ttft_comm_s / ALPHA_TTFT,
+				tbt_comm_s / ALPHA_TBT,
+			)
+		return (
+			ttft_comm_s + task.ttft_compute_time_s,
+			tbt_comm_s + task.tbt_compute_time_s,
+		)
+
+	def _satisfies_task_slo(
+		self,
+		task: InferenceTask,
+		ttft: TTFTComponents,
+		tbt: TBTComponents,
+	) -> bool:
+		"""以阶段端到端时间判断 TTFT/TBT SLO."""
+		ttft_s, tbt_s = self._stage_end_to_end_times_s(
+			task,
+			ttft.total_s(),
+			tbt.total_s(task.model_layers),
+		)
+		return task._satisfies_slo_seconds(ttft_s, tbt_s)
+
+	def _slo_adjusted_tokens(
+		self,
+		task: InferenceTask,
+		ttft: TTFTComponents,
+		tbt: TBTComponents,
+	) -> tuple[float, float, float]:
+		"""返回按端到端阶段时间调整的 Nr、TTFT、TBT."""
+		ttft_s, tbt_s = self._stage_end_to_end_times_s(
+			task,
+			ttft.total_s(),
+			tbt.total_s(task.model_layers),
+		)
+		return (
+			task.compute_slo_adjusted_tokens_from_seconds(ttft_s, tbt_s),
+			ttft_s,
+			tbt_s,
+		)
 
 	def _compute_ur(
 		self,
@@ -1500,30 +1577,41 @@ class Topology:
 		after_timings: Mapping[str, TaskInstanceTiming],
 	) -> tuple[float, int]:
 		"""
-		返回 (全局最大通信时间缩短量, 是否影响瓶颈实例).
+		返回 (全局最大端到端时间缩短量, 是否影响瓶颈实例).
 
-		瓶颈按端到端时间判断;缩短量仍取通信时间差.
-		是否影响瓶颈:任一瓶颈实例通信时间缩短量 > BANDWIDTH_EPS 时为 1,否则为 0.
+		瓶颈与缩短量都按端到端完成时间判断.
 		"""
 		if not before_timings:
 			return 0.0, 0
 		before_comm = task_instance_time_s_map(before_timings)
 		after_comm = task_instance_time_s_map(after_timings)
 		before_e2e: dict[str, float] = {}
+		after_e2e: dict[str, float] = {}
 		for name, comm_t in before_comm.items():
 			task = self.task_at(name)
 			if task is None:
 				before_e2e[name] = comm_t
+				after_e2e[name] = after_comm.get(name, comm_t)
 				continue
-			before_e2e[name] = self._end_to_end_time_s(task, comm_t)
+			before_e2e[name] = self._end_to_end_time_s(
+				task,
+				comm_t,
+				before_timings[name].ttft.total_s(),
+			)
+			after_timing = after_timings.get(name, before_timings[name])
+			after_e2e[name] = self._end_to_end_time_s(
+				task,
+				after_timing.instance_time_s,
+				after_timing.ttft.total_s(),
+			)
 		max_t = max(before_e2e.values())
 		bottleneck_names = frozenset(
 			name for name, t in before_e2e.items() if t == max_t
 		)
 		max_reduction = 0.0
 		bottleneck_reduction = 0.0
-		for name, before_t in before_comm.items():
-			reduction = before_t - after_comm.get(name, 0.0)
+		for name, before_t in before_e2e.items():
+			reduction = before_t - after_e2e.get(name, before_t)
 			max_reduction = max(max_reduction, reduction)
 			if name in bottleneck_names:
 				bottleneck_reduction = max(bottleneck_reduction, reduction)
@@ -1718,7 +1806,7 @@ class Topology:
 		share_scale: float,
 		baseline: TaskStageMarginalBaseline,
 		unchanged_stage_latency_s: float,
-	) -> tuple[float, float, bool, float, float, float]:
+	) -> tuple[float, float, bool, float, float, float, float]:
 		"""计算不依赖全局/peer 最大时间的 stage 候选本地结果."""
 		updated_stage_latency_s = (
 			task.compute_stage_latency_after_bandwidth_change(
@@ -1728,17 +1816,21 @@ class Topology:
 				unchanged_stage_latency_s,
 			)
 		)
-		(
-			updated_nr,
-			updated_instance_time_s,
-			updated_satisfies_limits,
-			updated_ttft_s,
-			updated_tbt_s,
-		) = task.compute_metrics_after_stage_latency_change(
+		updated_ttft, updated_tbt = task.ttft_tbt_after_stage_latency_change(
 			pool_od,
 			updated_stage_latency_s,
 			baseline.current_timing.ttft,
 			baseline.current_timing.tbt,
+		)
+		updated_instance_time_s = task.instance_time_s(updated_ttft, updated_tbt)
+		updated_nr, updated_ttft_s, updated_tbt_s = self._slo_adjusted_tokens(
+			task,
+			updated_ttft,
+			updated_tbt,
+		)
+		updated_satisfies_limits = task._satisfies_slo_seconds(
+			updated_ttft_s,
+			updated_tbt_s,
 		)
 		return (
 			updated_nr,
@@ -1747,6 +1839,7 @@ class Topology:
 			updated_stage_latency_s,
 			updated_ttft_s,
 			updated_tbt_s,
+			updated_ttft.total_s(),
 		)
 
 	def _compute_stage_unit_marginal_effect(
@@ -1759,6 +1852,7 @@ class Topology:
 		updated_satisfies_limits: bool,
 		updated_ttft_s: float,
 		updated_tbt_s: float,
+		updated_ttft_comm_s: float,
 	) -> tuple[float, float]:
 		"""使用当前实例端到端时间计算带宽单元 marginal effect."""
 		t_reduction_s = (
@@ -1774,8 +1868,13 @@ class Topology:
 			current_t = self._end_to_end_time_s(
 				task,
 				baseline.current_timing.instance_time_s,
+				baseline.current_timing.ttft.total_s(),
 			)
-			updated_t = self._end_to_end_time_s(task, updated_instance_time_s)
+			updated_t = self._end_to_end_time_s(
+				task,
+				updated_instance_time_s,
+				updated_ttft_comm_s,
+			)
 			if not updated_satisfies_limits:
 				updated_t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 			if baseline.degrade_current_t:
@@ -1788,8 +1887,11 @@ class Topology:
 		):
 			return float("-inf"), t_reduction_s
 
-		current_ttft_s = baseline.current_timing.ttft.total_s()
-		current_tbt_s = baseline.current_timing.tbt.total_s(task.model_layers)
+		_, current_ttft_s, current_tbt_s = self._slo_adjusted_tokens(
+			task,
+			baseline.current_timing.ttft,
+			baseline.current_timing.tbt,
+		)
 		current_ur = self._compute_ur(
 			task,
 			baseline.current_nr,
@@ -1813,7 +1915,8 @@ class Topology:
 	) -> TaskStageMarginalBaseline:
 		"""计算当前 task 可供整个 cluster 贪心过程复用的 marginal 基线."""
 		timing = self.task_instance_time_s[task.name]
-		current_nr = task.compute_slo_adjusted_tokens(
+		current_nr, _, _ = self._slo_adjusted_tokens(
+			task,
 			timing.ttft,
 			timing.tbt,
 		)
@@ -1822,7 +1925,7 @@ class Topology:
 			current_timing=timing,
 			degrade_current_t=(
 				self.instance_time_mode is not InstanceTimeMode.LIMIT
-				and not task._satisfies_slo_limits(timing.ttft, timing.tbt)
+				and not self._satisfies_task_slo(task, timing.ttft, timing.tbt)
 			),
 		)
 
@@ -2080,6 +2183,7 @@ class Topology:
 						updated_stage_latency_s,
 						updated_ttft_s,
 						updated_tbt_s,
+						updated_ttft_comm_s,
 					) = self._compute_stage_candidate_local_result(
 						info.task,
 						pool_od,
@@ -2106,6 +2210,7 @@ class Topology:
 							updated_satisfies_limits,
 							updated_ttft_s,
 							updated_tbt_s,
+							updated_ttft_comm_s,
 						)
 					)
 					evaluation = StageCandidateEvaluation(
@@ -2243,19 +2348,27 @@ class Topology:
 		timing: TaskInstanceTiming,
 	) -> float:
 		"""以单实例端到端 Ur 计算 sigmoid 调整后的理论有效 TPS."""
-		nr = task.compute_slo_adjusted_tokens(timing.ttft, timing.tbt)
+		nr, ttft_s, tbt_s = self._slo_adjusted_tokens(
+			task,
+			timing.ttft,
+			timing.tbt,
+		)
 		if self.instance_time_mode is InstanceTimeMode.LIMIT:
 			t = self._fixed_limit_instance_time_s()
 		else:
-			t = self._end_to_end_time_s(task, timing.instance_time_s)
-			if not task._satisfies_slo_limits(timing.ttft, timing.tbt):
+			t = self._end_to_end_time_s(
+				task,
+				timing.instance_time_s,
+				timing.ttft.total_s(),
+			)
+			if not self._satisfies_task_slo(task, timing.ttft, timing.tbt):
 				t *= DEFAULT_SLO_T_DEGRADATION_FACTOR
 		return self._compute_ur(
 			task,
 			nr,
 			t,
-			timing.ttft.total_s(),
-			timing.tbt.total_s(task.model_layers),
+			ttft_s,
+			tbt_s,
 		)
 
 	def _build_theoretical_tps_state(
@@ -2539,6 +2652,7 @@ class Topology:
 			times[task.name] = self._end_to_end_time_s(
 				task,
 				timing.instance_time_s,
+				timing.ttft.total_s(),
 			)
 		if not times:
 			return frozenset()
@@ -2827,8 +2941,8 @@ class Topology:
 		有效 TPS = 各实例有效 TPS 之和.
 
 		每个满足门限的实例 tokens = batch_size × output_tokens;
-		通信时间 = ttft + tbt + t_FA × L × (output_tokens - 2);
-		端到端时间 = 通信时间 + Clos 推导的计算时间.
+		通信时间 = ttft_comm + tbt_comm + t_FA × L × (output_tokens - 2);
+		端到端时间按 Clos 或 OXC/Uniform 的分阶段计算时间规则转换.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
 		details: list[TaskTpsDetail] = []
@@ -2849,12 +2963,21 @@ class Topology:
 				)
 
 			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
-			ttft_s = ttft.total_s()
-			tbt_s = tbt.total_s(task.model_layers)
+			ttft_comm_s = ttft.total_s()
+			tbt_comm_s = tbt.total_s(task.model_layers)
 			communication_time_s = task.communication_time_s(
-				ttft_s, tbt_s, tbt.fa_s
+				ttft_comm_s, tbt_comm_s, tbt.fa_s
 			)
-			instance_time_s = communication_time_s + task.compute_time_s
+			ttft_s, tbt_s = self._stage_end_to_end_times_s(
+				task,
+				ttft_comm_s,
+				tbt_comm_s,
+			)
+			instance_time_s = self._end_to_end_time_s(
+				task,
+				communication_time_s,
+				ttft_comm_s,
+			)
 
 			satisfies = (
 				math.isfinite(ttft_s)
@@ -3160,58 +3283,100 @@ def write_clos_compute_times(
 	t_mode: str,
 ) -> Path | None:
 	"""
-	由 Clos 最终通信时间推导各实例计算时间并写入 JSON.
+	由 Clos 最终通信时间分别推导 TTFT/TBT 计算时间并写入 JSON.
 
-	满足 SLO 的实例: T_compute = T_comm/α - T_comm.
-	不满足 SLO 的实例: 使用本用例达标实例中最小的 T_compute.
+	TTFT 计算时间按单次 TTFT 反推;TBT 计算时间按全部 decode 通信时间
+	反推后均摊到 output_tokens-1 次 TBT.
+	不满足 SLO 的实例使用本用例总计算时间最小的达标实例之分阶段计算时间.
 	若没有任何实例达标则不生成计算时间文件,记录未达标详情并返回 None.
 	"""
+	if not 0.0 < ALPHA_TTFT <= 1.0 or not 0.0 < ALPHA_TBT <= 1.0:
+		raise ValueError(
+			"ALPHA_TTFT and ALPHA_TBT must be in (0, 1], got "
+			f"{ALPHA_TTFT}, {ALPHA_TBT}"
+		)
 	output_path = resolve_compute_time_output_path(source_case, t_mode)
-	derived: list[
-		tuple[InferenceTask, float, float, bool, float, float]
-	] = []
-	satisfying_compute_times: list[float] = []
+	derived: list[ClosComputeTimeDerivation] = []
 	for task in topo.iter_tasks():
 		ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
-		ttft_s = ttft.total_s()
-		tbt_s = tbt.total_s(task.model_layers)
+		ttft_comm_s = ttft.total_s()
+		tbt_comm_s = tbt.total_s(task.model_layers)
 		communication_time_s = task.instance_time_s(ttft, tbt)
 		if communication_time_s <= 0.0 or not math.isfinite(communication_time_s):
 			raise ValueError(
 				f"task {task.name!r} has invalid Clos communication time "
 				f"{communication_time_s!r}"
 			)
-		compute_time_s = communication_time_s / ALPHA - communication_time_s
-		if compute_time_s < 0.0 or not math.isfinite(compute_time_s):
+		ttft_compute_time_s = (
+			ttft_comm_s / ALPHA_TTFT - ttft_comm_s
+		)
+		decode_steps = task.decode_steps()
+		tbt_total_comm_s = communication_time_s - ttft_comm_s
+		if abs(tbt_total_comm_s) <= BANDWIDTH_EPS:
+			tbt_total_comm_s = 0.0
+		if tbt_total_comm_s < 0.0:
+			raise ValueError(
+				f"task {task.name!r} has negative total TBT communication time "
+				f"{tbt_total_comm_s!r}"
+			)
+		tbt_total_compute_time_s = (
+			tbt_total_comm_s / ALPHA_TBT - tbt_total_comm_s
+		)
+		tbt_compute_time_s = (
+			tbt_total_compute_time_s / decode_steps
+			if decode_steps > 0
+			else 0.0
+		)
+		total_compute_time_s = (
+			ttft_compute_time_s + tbt_total_compute_time_s
+		)
+		if total_compute_time_s < 0.0 or not math.isfinite(
+			total_compute_time_s
+		):
 			raise ValueError(
 				f"task {task.name!r} has invalid derived compute time "
-				f"{compute_time_s!r}"
+				f"{total_compute_time_s!r}"
 			)
-		satisfies = task._satisfies_slo_limits(ttft, tbt)
-		derived.append(
-			(
+		ttft_end_to_end_s, tbt_end_to_end_s = (
+			topo._stage_end_to_end_times_s(
 				task,
-				communication_time_s,
-				compute_time_s,
-				satisfies,
-				ttft_s,
-				tbt_s,
+				ttft_comm_s,
+				tbt_comm_s,
 			)
 		)
-		if satisfies:
-			satisfying_compute_times.append(compute_time_s)
+		satisfies = task._satisfies_slo_seconds(
+			ttft_end_to_end_s,
+			tbt_end_to_end_s,
+		)
+		derived.append(
+			ClosComputeTimeDerivation(
+				task=task,
+				communication_time_s=communication_time_s,
+				ttft_comm_s=ttft_comm_s,
+				tbt_comm_s=tbt_comm_s,
+				ttft_compute_time_s=ttft_compute_time_s,
+				tbt_compute_time_s=tbt_compute_time_s,
+				total_compute_time_s=total_compute_time_s,
+				satisfies_slo=satisfies,
+				ttft_end_to_end_s=ttft_end_to_end_s,
+				tbt_end_to_end_s=tbt_end_to_end_s,
+			)
+		)
 
-	unsatisfied = [entry for entry in derived if not entry[3]]
+	satisfying = [entry for entry in derived if entry.satisfies_slo]
+	unsatisfied = [entry for entry in derived if not entry.satisfies_slo]
 	if unsatisfied:
-		topo._write_run_output("Clos 未满足 SLO 的实例:")
-		for task, _, _, _, ttft_s, tbt_s in unsatisfied:
-			topo._write_run_output(
-				f"  task {task.name!r}: "
-				f"ttft={ttft_s:.6g}s (limit={task.ttft_limit_s:.6g}s), "
-				f"tbt={tbt_s:.6g}s (limit={task.tbt_limit_s:.6g}s)"
+		print(f"Clos 用例 {source_case!r} 未满足 SLO 的实例:")
+		for entry in unsatisfied:
+			print(
+				f"  task {entry.task.name!r}: "
+				f"ttft={entry.ttft_end_to_end_s:.6g}s "
+				f"(limit={entry.task.ttft_limit_s:.6g}s), "
+				f"tbt={entry.tbt_end_to_end_s:.6g}s "
+				f"(limit={entry.task.tbt_limit_s:.6g}s)"
 			)
 
-	if not satisfying_compute_times:
+	if not satisfying:
 		if output_path.is_file():
 			output_path.unlink()
 		print(
@@ -3220,21 +3385,34 @@ def write_clos_compute_times(
 			"后续 OXC/Uniform 运行必须跳过该逻辑用例。"
 		)
 		return None
-	fallback_compute_time_s = min(satisfying_compute_times)
+	fallback = min(satisfying, key=lambda entry: entry.total_compute_time_s)
 
 	task_payload: dict[str, dict[str, float]] = {}
-	for task, communication_time_s, compute_time_s, satisfies, _, _ in derived:
-		if not satisfies:
-			compute_time_s = fallback_compute_time_s
-		task.compute_time_s = compute_time_s
-		task_payload[task.name] = {
-			"communication_time_s": communication_time_s,
-			"compute_time_s": compute_time_s,
+	for entry in derived:
+		ttft_compute_time_s = entry.ttft_compute_time_s
+		tbt_compute_time_s = entry.tbt_compute_time_s
+		if not entry.satisfies_slo:
+			ttft_compute_time_s = fallback.ttft_compute_time_s
+			tbt_compute_time_s = fallback.tbt_compute_time_s
+		entry.task.ttft_compute_time_s = ttft_compute_time_s
+		entry.task.tbt_compute_time_s = tbt_compute_time_s
+		task_payload[entry.task.name] = {
+			"communication_time_s": entry.communication_time_s,
+			"ttft_comm_s": entry.ttft_comm_s,
+			"tbt_comm_s": entry.tbt_comm_s,
+			"ttft_compute_time_s": ttft_compute_time_s,
+			"tbt_compute_time_s": tbt_compute_time_s,
+			"total_compute_time_s": (
+				ttft_compute_time_s
+				+ tbt_compute_time_s * entry.task.decode_steps()
+			),
 		}
 
 	payload = {
-		"schema_version": 1,
-		"alpha": ALPHA,
+		"schema_version": 2,
+		"alpha_ttft": ALPHA_TTFT,
+		"alpha_tbt": ALPHA_TBT,
+		"data_volume_scheme": derived[0].task.data_volume_scheme,
 		"source_case": source_case,
 		"source_baseline": clos_baseline,
 		"t_mode": t_mode,
@@ -3264,7 +3442,7 @@ def load_compute_times(
 	payload = json.loads(input_path.read_text(encoding="utf-8"))
 	if not isinstance(payload, Mapping):
 		raise ValueError(f"compute-time file must contain an object: {input_path}")
-	if payload.get("schema_version") != 1:
+	if payload.get("schema_version") != 2:
 		raise ValueError(
 			f"unsupported compute-time schema_version in {input_path}: "
 			f"{payload.get('schema_version')!r}"
@@ -3275,13 +3453,25 @@ def load_compute_times(
 			f"expected {source_case!r}, got {payload.get('source_case')!r}"
 		)
 	try:
-		file_alpha = float(payload["alpha"])
+		file_alpha_ttft = float(payload["alpha_ttft"])
+		file_alpha_tbt = float(payload["alpha_tbt"])
 	except (KeyError, TypeError, ValueError) as exc:
-		raise ValueError(f"invalid alpha in compute-time file: {input_path}") from exc
-	if not math.isclose(file_alpha, ALPHA, rel_tol=0.0, abs_tol=1e-12):
 		raise ValueError(
-			f"compute-time alpha mismatch in {input_path}: "
-			f"expected {ALPHA}, got {file_alpha}"
+			f"invalid TTFT/TBT alpha in compute-time file: {input_path}"
+		) from exc
+	if not math.isclose(
+		file_alpha_ttft, ALPHA_TTFT, rel_tol=0.0, abs_tol=1e-12
+	):
+		raise ValueError(
+			f"compute-time TTFT alpha mismatch in {input_path}: "
+			f"expected {ALPHA_TTFT}, got {file_alpha_ttft}"
+		)
+	if not math.isclose(
+		file_alpha_tbt, ALPHA_TBT, rel_tol=0.0, abs_tol=1e-12
+	):
+		raise ValueError(
+			f"compute-time TBT alpha mismatch in {input_path}: "
+			f"expected {ALPHA_TBT}, got {file_alpha_tbt}"
 		)
 	if payload.get("t_mode") != t_mode:
 		raise ValueError(
@@ -3299,6 +3489,17 @@ def load_compute_times(
 			f"compute-time task names mismatch in {input_path}: "
 			f"expected {sorted(expected_names)}, got {sorted(actual_names)}"
 		)
+	expected_schemes = {
+		task.data_volume_scheme for task in topo.iter_tasks()
+	}
+	if len(expected_schemes) != 1 or payload.get(
+		"data_volume_scheme"
+	) not in expected_schemes:
+		raise ValueError(
+			f"compute-time data_volume_scheme mismatch in {input_path}: "
+			f"expected {sorted(expected_schemes)}, got "
+			f"{payload.get('data_volume_scheme')!r}"
+		)
 	for task in topo.iter_tasks():
 		entry = task_payload.get(task.name)
 		if not isinstance(entry, Mapping):
@@ -3306,17 +3507,26 @@ def load_compute_times(
 				f"invalid compute-time entry for task {task.name!r} in {input_path}"
 			)
 		try:
-			compute_time_s = float(entry["compute_time_s"])
+			ttft_compute_time_s = float(entry["ttft_compute_time_s"])
+			tbt_compute_time_s = float(entry["tbt_compute_time_s"])
 		except (KeyError, TypeError, ValueError) as exc:
 			raise ValueError(
-				f"invalid compute_time_s for task {task.name!r} in {input_path}"
+				f"invalid staged compute time for task {task.name!r} "
+				f"in {input_path}"
 			) from exc
-		if compute_time_s < 0.0 or not math.isfinite(compute_time_s):
+		if (
+			ttft_compute_time_s < 0.0
+			or tbt_compute_time_s < 0.0
+			or not math.isfinite(ttft_compute_time_s)
+			or not math.isfinite(tbt_compute_time_s)
+		):
 			raise ValueError(
-				f"task {task.name!r} has invalid compute_time_s "
-				f"{compute_time_s!r} in {input_path}"
+				f"task {task.name!r} has invalid staged compute times "
+				f"{ttft_compute_time_s!r}, {tbt_compute_time_s!r} "
+				f"in {input_path}"
 			)
-		task.compute_time_s = compute_time_s
+		task.ttft_compute_time_s = ttft_compute_time_s
+		task.tbt_compute_time_s = tbt_compute_time_s
 
 
 def run_task_suite(
