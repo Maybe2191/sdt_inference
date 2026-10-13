@@ -43,8 +43,8 @@ BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
-ALPHA_TTFT = 0.1
-ALPHA_TBT = 0.1
+ALPHA_TTFT = 0.5839
+ALPHA_TBT = 0.5839
 UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -142,7 +142,7 @@ def compute_stage_data_volumes_from_model(
 		* 8
 		/ _BITS_PER_GB
 	)
-	ttft_data_volume = kv_gb * input_tokens * batch_size * 0.2
+	ttft_data_volume = kv_gb * input_tokens * batch_size * ALPHA_TTFT
 	tbt_data_volume = ttft_data_volume
 	return ttft_data_volume, tbt_data_volume
 
@@ -164,7 +164,7 @@ def compute_ep_data_volume_gb(
 	if H <= 0 or topK <= 0 or batch_size <= 0 or a_pool_card_count <= 0:
 		return 0.0
 	_BITS_PER_GB = 10 ** 9
-	total_bytes = batch_size * H * topK * 0.2 * 2
+	total_bytes = batch_size * H * topK * ALPHA_TTFT * 2
 	return total_bytes * 8 / _BITS_PER_GB
 
 
@@ -3365,17 +3365,6 @@ def write_clos_compute_times(
 
 	satisfying = [entry for entry in derived if entry.satisfies_slo]
 	unsatisfied = [entry for entry in derived if not entry.satisfies_slo]
-	if unsatisfied:
-		print(f"Clos 用例 {source_case!r} 未满足 SLO 的实例:")
-		for entry in unsatisfied:
-			print(
-				f"  task {entry.task.name!r}: "
-				f"ttft={entry.ttft_end_to_end_s:.6g}s "
-				f"(limit={entry.task.ttft_limit_s:.6g}s), "
-				f"tbt={entry.tbt_end_to_end_s:.6g}s "
-				f"(limit={entry.task.tbt_limit_s:.6g}s)"
-			)
-
 	if not satisfying:
 		if output_path.is_file():
 			output_path.unlink()

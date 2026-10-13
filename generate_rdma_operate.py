@@ -125,7 +125,7 @@ def _write_phase(
 			"Type:rdma_send, "
 			f"src_node:{src_node}, src_port:0, "
 			f"dst_node:{dst_node}, dst_port:0, "
-			f"priority:{priority}, msg_len:{int(msg_len/100)}\n"
+			f"priority:{priority}, msg_len:{int(msg_len*0.5)}\n"
 		)
 
 
@@ -190,7 +190,7 @@ def _assign_priorities(
 
 	# Preserve the agreed set2_qwen_96NPU order; reverse P->K traffic follows
 	# all bandwidth-bearing directions from the Clos result.
-	for directions in ((KP, KA, AF, PA), (PK,)):
+	for directions in ((KP, PA, KA, AF), (PK,)):
 		for model_index, task in enumerate(tasks):
 			for direction in directions:
 				if (
