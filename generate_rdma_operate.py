@@ -188,25 +188,43 @@ def _assign_priorities(
 	]
 	next_priority = 0
 
-	# Preserve the agreed set2_qwen_96NPU order; reverse P->K traffic follows
-	# all bandwidth-bearing directions from the Clos result.
-	for directions in ((KP, PA, KA, AF), (PK,)):
-		for model_index, task in enumerate(tasks):
-			for direction in directions:
-				if (
-					direction != AF
-					and stage_data_volume_ratio(
-						DIRECTION_POOL_PAIRS[direction],
-						data_volume_scheme=task.data_volume_scheme,
-					)
-					<= 0.0
-				):
-					continue
-				for frame_pair in _inter_frame_frame_pairs(task, direction):
-					plans[model_index].setdefault(direction, {})[
-						frame_pair
-					] = next_priority
-					next_priority += 1
+	# Bandwidth-bearing directions first (KP, PA, KA, AF). P->K reuses the
+	# matching K->P priority on the reversed frame pair.
+	for model_index, task in enumerate(tasks):
+		for direction in (KP, PA, KA, AF):
+			if (
+				direction != AF
+				and stage_data_volume_ratio(
+					DIRECTION_POOL_PAIRS[direction],
+					data_volume_scheme=task.data_volume_scheme,
+				)
+				<= 0.0
+			):
+				continue
+			for frame_pair in _inter_frame_frame_pairs(task, direction):
+				plans[model_index].setdefault(direction, {})[
+					frame_pair
+				] = next_priority
+				next_priority += 1
+
+	for model_index, task in enumerate(tasks):
+		if (
+			stage_data_volume_ratio(
+				DIRECTION_POOL_PAIRS[PK],
+				data_volume_scheme=task.data_volume_scheme,
+			)
+			<= 0.0
+		):
+			continue
+		kp_priorities = plans[model_index].get(KP, {})
+		pk_plan = plans[model_index].setdefault(PK, {})
+		for frame_pair in _inter_frame_frame_pairs(task, PK):
+			reversed_pair = (frame_pair[1], frame_pair[0])
+			priority = kp_priorities.get(reversed_pair)
+			if priority is None:
+				priority = next_priority
+				next_priority += 1
+			pk_plan[frame_pair] = priority
 	return tuple(plans)
 
 
