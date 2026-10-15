@@ -57,6 +57,12 @@ CLOS_CASE_ROOT_RE = re.compile(
 )
 # oxc 模式估算用:每框交换机总带宽(与 DEFAULT_SWITCH_BANDWIDTH 一致)
 DEFAULT_FRAME_SWITCH_BANDWIDTH = DEFAULT_SWITCH_BANDWIDTH
+# Clos 最上层共享带宽.分配值只作为同时在传的框对权重.
+CLOS_SHARED_UPLINK_COUNT = 256
+CLOS_SHARED_BANDWIDTH_GBPS = (
+	CLOS_SHARED_UPLINK_COUNT * DEFAULT_SWITCH_BANDWIDTH
+)
+_CLOS_REMAINING_EPS_GB = 1e-6
 
 
 class TorchDTypeBytes(Enum):
@@ -699,6 +705,382 @@ class EffectiveTpsResult:
 	satisfying_tokens: int
 	max_instance_time_s: float
 	task_details: tuple[TaskTpsDetail, ...]
+
+
+def _clos_stage_flows(
+	task: InferenceTask,
+	pool_od: tuple[str, str],
+) -> tuple[tuple[float, float], ...]:
+	"""该阶段有数据量的框对,返回 (分配带宽权重, 数据量 Gb)."""
+	dv_inner = task.data_volume_by_ordered_pool_pair.get(pool_od, {})
+	bw_inner = task.bandwidth_by_ordered_pool_pair.get(pool_od, {})
+	flows: list[tuple[float, float]] = []
+	for frame_pair, data_volume in dv_inner.items():
+		volume = float(data_volume)
+		if volume <= 0.0:
+			continue
+		flows.append((float(bw_inner.get(frame_pair, 0.0)), volume))
+	return tuple(flows)
+
+
+@dataclass
+class _ClosTaskSim:
+	"""单个实例在共享 Clos 时间线上的进度."""
+
+	prefix: tuple[tuple[str, tuple[tuple[float, float], ...]], ...]
+	prefix_index: int
+	fa_template: tuple[tuple[float, float], ...]
+	fa_total: int
+	fa_done: int
+	layers_per_tbt: int
+	ka_in_ttft: bool
+	active: list[list[float]]
+	active_kind: str
+	t_pa: float | None = None
+	t_ka: float | None = None
+	t_first_tbt: float | None = None
+	t_comm: float | None = None
+	infinite: bool = False
+
+
+def _clos_mark_prefix(state: _ClosTaskSim, kind: str, clock: float) -> None:
+	if kind == "pa":
+		state.t_pa = clock
+	elif kind == "ka":
+		state.t_ka = clock
+
+
+def _clos_block(state: _ClosTaskSim) -> None:
+	state.infinite = True
+	state.active = []
+	state.t_comm = float("inf")
+
+
+def _clos_activate(state: _ClosTaskSim, clock: float) -> None:
+	if state.infinite or state.t_comm is not None:
+		return
+	while state.prefix_index < len(state.prefix):
+		kind, flows = state.prefix[state.prefix_index]
+		if not flows:
+			_clos_mark_prefix(state, kind, clock)
+			state.prefix_index += 1
+			continue
+		if any(weight <= 0.0 for weight, _volume in flows):
+			_clos_block(state)
+			return
+		state.active = [[weight, volume] for weight, volume in flows]
+		state.active_kind = kind
+		return
+	if state.fa_template and state.fa_done < state.fa_total:
+		if any(weight <= 0.0 for weight, _volume in state.fa_template):
+			_clos_block(state)
+			return
+		state.active = [
+			[weight, volume] for weight, volume in state.fa_template
+		]
+		state.active_kind = "fa"
+		return
+	state.active = []
+	state.t_comm = clock
+
+
+def _clos_complete_stage(state: _ClosTaskSim, clock: float) -> None:
+	if state.active_kind == "fa":
+		state.fa_done += 1
+		if (
+			state.t_first_tbt is None
+			and state.fa_done >= state.layers_per_tbt
+		):
+			state.t_first_tbt = clock
+	else:
+		_clos_mark_prefix(state, state.active_kind, clock)
+		state.prefix_index += 1
+	state.active = []
+	_clos_activate(state, clock)
+
+
+def _clos_drain_flows(
+	flows: Sequence[Sequence[float]],
+	capacity_gbps: float,
+) -> float:
+	"""同一实例内多条框对传完当前剩余数据需要的时间."""
+	pending = [
+		[flow[0], flow[1]]
+		for flow in flows
+		if flow[1] > _CLOS_REMAINING_EPS_GB
+	]
+	elapsed = 0.0
+	while pending:
+		total_weight = sum(flow[0] for flow in pending)
+		if total_weight <= 0.0 or any(flow[0] <= 0.0 for flow in pending):
+			return float("inf")
+		dt = min(
+			flow[1] * total_weight / (flow[0] * capacity_gbps)
+			for flow in pending
+		)
+		elapsed += dt
+		remaining_flows: list[list[float]] = []
+		for weight, remaining in pending:
+			remaining -= weight / total_weight * capacity_gbps * dt
+			if remaining > _CLOS_REMAINING_EPS_GB:
+				remaining_flows.append([weight, remaining])
+		pending = remaining_flows
+	return elapsed
+
+
+def _clos_remember_first_tbt(
+	state: _ClosTaskSim,
+	epoch_start: float,
+	remaining: float,
+	rate: float,
+	volume: float,
+	horizon: float,
+) -> None:
+	if state.t_first_tbt is not None or rate <= 0.0:
+		return
+	completions_needed = state.layers_per_tbt - state.fa_done
+	if completions_needed <= 0:
+		state.t_first_tbt = epoch_start
+		return
+	t_boundary = remaining / rate + (completions_needed - 1) * (volume / rate)
+	if t_boundary <= horizon + 1e-9 * max(1.0, horizon):
+		state.t_first_tbt = epoch_start + t_boundary
+
+
+def _clos_consume_single_fa(
+	state: _ClosTaskSim,
+	sent: float,
+	volume: float,
+	clock: float,
+) -> None:
+	"""在恒定速率下把 sent Gb 记入当前及后续 FA."""
+	remaining = state.active[0][1]
+	if sent < remaining - _CLOS_REMAINING_EPS_GB:
+		state.active[0][1] = remaining - sent
+		return
+	sent -= remaining
+	state.fa_done += 1
+	if volume <= 0.0:
+		_clos_block(state)
+		return
+	extra = int(sent / volume + 1e-8)
+	leftover = sent - extra * volume
+	if leftover < 0.0 and leftover > -_CLOS_REMAINING_EPS_GB:
+		leftover = 0.0
+	state.fa_done += extra
+	if leftover >= volume - _CLOS_REMAINING_EPS_GB:
+		state.fa_done += 1
+		leftover = 0.0
+	if state.fa_done >= state.fa_total:
+		state.fa_done = state.fa_total
+		state.active = []
+		state.t_comm = clock
+		return
+	state.active[0][1] = volume - leftover
+	if state.active[0][1] <= _CLOS_REMAINING_EPS_GB:
+		state.fa_done += 1
+		if state.fa_done >= state.fa_total:
+			state.fa_done = state.fa_total
+			state.active = []
+			state.t_comm = clock
+			return
+		state.active[0][1] = volume
+
+
+def _clos_fast_forward_fa(
+	states: Sequence[_ClosTaskSim],
+	clock: float,
+	capacity_gbps: float,
+) -> float:
+	"""FA 阶段权重不变时直接跳到下一个实例结束,避免逐次解码步进."""
+	while True:
+		running = [
+			state
+			for state in states
+			if state.t_comm is None and not state.infinite and state.active
+		]
+		if not running:
+			return clock
+		single_flow_fa = all(
+			state.active_kind == "fa" and len(state.active) == 1
+			for state in running
+		)
+		if single_flow_fa:
+			total_weight = sum(state.active[0][0] for state in running)
+			epoch_start = clock
+			horizons: list[float] = []
+			for state in running:
+				weight, remaining = state.active[0]
+				rate = weight / total_weight * capacity_gbps
+				volume = state.fa_template[0][1]
+				later = max(0, state.fa_total - state.fa_done - 1)
+				horizons.append(
+					remaining / rate + later * (volume / rate)
+				)
+			horizon = min(horizons)
+			clock = epoch_start + horizon
+			for state, time_left in zip(running, horizons, strict=True):
+				weight, remaining = state.active[0]
+				rate = weight / total_weight * capacity_gbps
+				volume = state.fa_template[0][1]
+				_clos_remember_first_tbt(
+					state,
+					epoch_start,
+					remaining,
+					rate,
+					volume,
+					horizon,
+				)
+				if time_left <= horizon + 1e-9 * max(1.0, horizon):
+					state.fa_done = state.fa_total
+					state.active = []
+					state.t_comm = epoch_start + time_left
+				else:
+					_clos_consume_single_fa(
+						state,
+						rate * horizon,
+						volume,
+						clock,
+					)
+			continue
+		if len(running) == 1 and running[0].active_kind == "fa":
+			state = running[0]
+			current = _clos_drain_flows(state.active, capacity_gbps)
+			if not math.isfinite(current):
+				_clos_block(state)
+				return clock
+			clock += current
+			state.fa_done += 1
+			state.active = []
+			if (
+				state.t_first_tbt is None
+				and state.fa_done >= state.layers_per_tbt
+			):
+				state.t_first_tbt = clock
+			left = state.fa_total - state.fa_done
+			if left <= 0:
+				state.t_comm = clock
+				return clock
+			one_fa = _clos_drain_flows(state.fa_template, capacity_gbps)
+			if not math.isfinite(one_fa):
+				_clos_block(state)
+				return clock
+			if state.t_first_tbt is None:
+				needed = state.layers_per_tbt - state.fa_done
+				if needed > 0:
+					state.t_first_tbt = clock + one_fa * needed
+			clock += one_fa * left
+			state.fa_done = state.fa_total
+			state.t_comm = clock
+			return clock
+		return clock
+
+
+def _build_clos_task_sim(task: InferenceTask) -> _ClosTaskSim:
+	if task.output_tokens is None or task.model_layers is None:
+		raise ValueError(
+			f"task {task.name!r} missing output_tokens or model_layers"
+		)
+	decode_steps = max(0, task.output_tokens - 1)
+	fa_template = _clos_stage_flows(task, (PoolKind.F, PoolKind.A))
+	return _ClosTaskSim(
+		prefix=(
+			("kp", _clos_stage_flows(task, (PoolKind.K, PoolKind.P))),
+			("pa", _clos_stage_flows(task, (PoolKind.P, PoolKind.A))),
+			("ka", _clos_stage_flows(task, (PoolKind.K, PoolKind.A))),
+		),
+		prefix_index=0,
+		fa_template=fa_template,
+		fa_total=task.model_layers * decode_steps if fa_template else 0,
+		fa_done=0,
+		layers_per_tbt=task.model_layers,
+		ka_in_ttft=task._ka_in_ttft(),
+		active=[],
+		active_kind="",
+	)
+
+
+def _clos_task_times(state: _ClosTaskSim) -> tuple[float, float, float]:
+	"""返回 (ttft_comm, 第一次 TBT 通信, 全部通信完成时刻)."""
+	if (
+		state.infinite
+		or state.t_comm is None
+		or state.t_pa is None
+		or state.t_ka is None
+	):
+		return (float("inf"), float("inf"), float("inf"))
+	ttft_comm = state.t_ka if state.ka_in_ttft else state.t_pa
+	tbt_start = state.t_ka if state.ka_in_ttft else state.t_pa
+	if state.t_first_tbt is None:
+		tbt_comm = 0.0 if state.ka_in_ttft else state.t_ka - state.t_pa
+	else:
+		tbt_comm = state.t_first_tbt - tbt_start
+	if -1e-9 < tbt_comm < 0.0:
+		tbt_comm = 0.0
+	return (ttft_comm, tbt_comm, state.t_comm)
+
+
+def _shared_clos_communication_times(
+	tasks: Sequence[InferenceTask],
+	*,
+	capacity_gbps: float,
+) -> list[tuple[float, float, float]]:
+	"""
+	所有实例从 t=0 按 KP、PA、KA、FA 推进.
+
+	同一时刻在传的框对按分配带宽分享 capacity_gbps.
+	FA 重复 model_layers × (output_tokens - 1) 次.
+	"""
+	if capacity_gbps <= 0.0:
+		raise ValueError(
+			f"Clos shared bandwidth must be positive, got {capacity_gbps}"
+		)
+	states = [_build_clos_task_sim(task) for task in tasks]
+	clock = 0.0
+	for state in states:
+		_clos_activate(state, clock)
+
+	max_steps = 16
+	for state in states:
+		flow_count = max(
+			(len(flows) for _kind, flows in state.prefix),
+			default=1,
+		)
+		flow_count = max(flow_count, len(state.fa_template), 1)
+		max_steps += (len(state.prefix) + state.fa_total) * flow_count
+	max_steps *= 2
+
+	steps = 0
+	while True:
+		clock = _clos_fast_forward_fa(states, clock, capacity_gbps)
+		running = [state for state in states if state.active]
+		if not running:
+			break
+		steps += 1
+		if steps > max_steps:
+			raise RuntimeError("shared Clos timing did not converge")
+		total_weight = sum(flow[0] for state in running for flow in state.active)
+		dt = min(
+			flow[1] * total_weight / (flow[0] * capacity_gbps)
+			for state in running
+			for flow in state.active
+		)
+		if not math.isfinite(dt) or dt < 0.0:
+			for state in running:
+				_clos_block(state)
+			break
+		clock += dt
+		for state in running:
+			still: list[list[float]] = []
+			for weight, remaining in state.active:
+				rate = weight / total_weight * capacity_gbps
+				remaining -= rate * dt
+				if remaining > _CLOS_REMAINING_EPS_GB:
+					still.append([weight, remaining])
+			state.active = still
+			if not state.active:
+				_clos_complete_stage(state, clock)
+	return [_clos_task_times(state) for state in states]
 
 
 @dataclass(frozen=True)
@@ -2940,11 +3322,16 @@ class Topology:
 		"""
 		有效 TPS = 各实例有效 TPS 之和.
 
-		每个满足门限的实例 tokens = batch_size × output_tokens;
-		通信时间 = ttft_comm + tbt_comm + t_FA × L × (output_tokens - 2);
-		端到端时间按 Clos 或 OXC/Uniform 的分阶段计算时间规则转换.
+		Clos 用共享最上层带宽的并行时间线;OXC/Uniform 仍按各框对
+		data/bandwidth 独立计时.端到端换算与门限判断不变.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
+		if self.is_clos_source_run:
+			return self._compute_effective_tps_shared_clos()
+		return self._compute_effective_tps_allocated()
+
+	def _compute_effective_tps_allocated(self) -> EffectiveTpsResult:
+		"""各框对用自己的分配带宽计算 data/bandwidth."""
 		details: list[TaskTpsDetail] = []
 		satisfying_tokens = 0
 		max_instance_time_s = 0.0
@@ -3014,6 +3401,88 @@ class Topology:
 		if not details:
 			return EffectiveTpsResult(0.0, 0, 0.0, ())
 
+		return EffectiveTpsResult(
+			effective_tps=effective_tps,
+			satisfying_tokens=satisfying_tokens,
+			max_instance_time_s=max_instance_time_s,
+			task_details=tuple(details),
+		)
+
+	def _compute_effective_tps_shared_clos(self) -> EffectiveTpsResult:
+		"""实例同时开始,按权重分享 Clos 最上层带宽后的完成时间与 TPS."""
+		tasks = tuple(self.iter_tasks())
+		for task in tasks:
+			if (
+				task.ttft_limit_s is None
+				or task.tbt_limit_s is None
+				or task.output_tokens is None
+				or task.batch_size is None
+			):
+				raise ValueError(
+					f"task {task.name!r} missing ttft_limit_s, tbt_limit_s, "
+					f"output_tokens or batch_size for effective TPS"
+				)
+		comm_times = _shared_clos_communication_times(
+			tasks,
+			capacity_gbps=CLOS_SHARED_BANDWIDTH_GBPS,
+		)
+		details: list[TaskTpsDetail] = []
+		satisfying_tokens = 0
+		max_instance_time_s = 0.0
+		effective_tps = 0.0
+		for task, (ttft_comm_s, tbt_comm_s, communication_time_s) in zip(
+			tasks, comm_times, strict=True
+		):
+			if (
+				math.isfinite(ttft_comm_s)
+				and math.isfinite(tbt_comm_s)
+				and math.isfinite(communication_time_s)
+			):
+				ttft_s, tbt_s = self._stage_end_to_end_times_s(
+					task,
+					ttft_comm_s,
+					tbt_comm_s,
+				)
+				instance_time_s = self._end_to_end_time_s(
+					task,
+					communication_time_s,
+					ttft_comm_s,
+				)
+			else:
+				ttft_s = float("inf")
+				tbt_s = float("inf")
+				instance_time_s = float("inf")
+			satisfies = (
+				math.isfinite(ttft_s)
+				and math.isfinite(tbt_s)
+				and math.isfinite(instance_time_s)
+				and ttft_s <= task.ttft_limit_s
+				and tbt_s <= task.tbt_limit_s
+			)
+			tokens = task.batch_size * task.output_tokens if satisfies else 0
+			task_effective_tps = (
+				tokens / instance_time_s
+				if tokens > 0
+				and instance_time_s > 0.0
+				and math.isfinite(instance_time_s)
+				else 0.0
+			)
+			satisfying_tokens += tokens
+			max_instance_time_s = max(max_instance_time_s, instance_time_s)
+			effective_tps += task_effective_tps
+			details.append(
+				TaskTpsDetail(
+					task_name=task.name,
+					ttft_s=ttft_s,
+					tbt_s=tbt_s,
+					instance_time_s=instance_time_s,
+					satisfies_limits=satisfies,
+					tokens=tokens,
+					effective_tps=task_effective_tps,
+				)
+			)
+		if not details:
+			return EffectiveTpsResult(0.0, 0, 0.0, ())
 		return EffectiveTpsResult(
 			effective_tps=effective_tps,
 			satisfying_tokens=satisfying_tokens,
