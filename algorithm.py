@@ -1927,9 +1927,9 @@ class Topology:
 				if oxc is None:
 					raise ValueError(f"unknown oxc_id {oxc_id} in cluster assignment")
 				oxc.add_link(fa, fb)
-				self._write_run_output(
-					f"connect oxc = {oxc_id} frame_a = {fa} frame_b = {fb}"
-				)
+				# self._write_run_output(
+				# 	f"connect oxc = {oxc_id} frame_a = {fa} frame_b = {fb}"
+				# )
 
 	def _allocate_cluster_link_bandwidth(
 		self, cluster: frozenset[tuple[int, int]]
@@ -4104,6 +4104,17 @@ def run_task_suite(
 					f"tbt={detail.tbt_s:.6g}s, instance_time={detail.instance_time_s:.6g}s, "
 					f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}, "
 					f"effective_tps={detail.effective_tps:.6g}"
+				)
+				task = topo.task_at(detail.task_name)
+				if task is None:
+					continue
+				ttft, tbt = task.compute_ttft_tbt(
+					task.bandwidth_by_ordered_pool_pair
+				)
+				run_output.write_line(
+					f"    stage_time: kp={ttft.kp_s:.6g}s, pa={ttft.pa_s:.6g}s, "
+					f"ka={(ttft.ka_s + tbt.ka_s):.6g}s, af={tbt.af_s:.6g}s, "
+					f"fa={tbt.fa_s:.6g}s"
 				)
 			run_output.write_line(
 				"=== final bandwidth allocation by task / stage / pool pair ==="
