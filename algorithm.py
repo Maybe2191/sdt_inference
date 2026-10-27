@@ -4,6 +4,8 @@
 拓扑连接清单由 topology_builder 生成;用例配置见
 {project_root}/test_cases/{task_name}/task_config.json.
 支持 --task-name=task1,task2 依次独立运行各用例目录.
+--task-name=a,b,(c,d) 把括号内用例作为一组,共用组内 TBT SLO 最小的
+Clos 用例写出的计算时间.
 """
 
 from __future__ import annotations
@@ -286,21 +288,180 @@ def resolve_clos_compute_time_source(
 	return fallback_case, resolve_compute_time_output_path(fallback_case, t_mode)
 
 
-def parse_task_names(task_names: str) -> list[str]:
-	"""解析 --task-name,支持逗号分隔的多个用例目录名."""
-	names = [part.strip() for part in task_names.split(",")]
-	names = [name for name in names if name]
-	if not names:
+@dataclass(frozen=True)
+class TaskSuiteRun:
+	"""一次用例运行,以及它要读取的计算时间来源."""
+
+	task_name: str
+	compute_time_case: str | None = None
+	write_compute_time: bool = True
+
+
+def parse_task_name_groups(task_names: str) -> list[list[str]]:
+	"""解析 --task-name.括号内的目录名是一组,组内逗号不拆组."""
+	groups: list[list[str]] = []
+	group: list[str] = []
+	token: list[str] = []
+	depth = 0
+
+	def finish_token() -> None:
+		name = "".join(token).strip()
+		token.clear()
+		if not name:
+			return
+		if depth == 0:
+			groups.append([name])
+		else:
+			group.append(name)
+
+	for char in task_names:
+		if char == "(":
+			if depth != 0:
+				raise ValueError("nested task-name groups are not supported")
+			if "".join(token).strip():
+				raise ValueError(
+					"task-name group must be a comma-separated item, "
+					f"got {task_names!r}"
+				)
+			token.clear()
+			depth = 1
+			continue
+		if char == ")":
+			if depth != 1:
+				raise ValueError(f"unbalanced ')' in task-name {task_names!r}")
+			finish_token()
+			if len(group) < 2:
+				raise ValueError(
+					"a task-name group must contain at least two cases, "
+					f"got {task_names!r}"
+				)
+			groups.append(group)
+			group = []
+			depth = 0
+			continue
+		if char == ",":
+			finish_token()
+			continue
+		token.append(char)
+	if depth != 0:
+		raise ValueError(f"unbalanced '(' in task-name {task_names!r}")
+	finish_token()
+	if group:
+		raise ValueError(f"unbalanced '(' in task-name {task_names!r}")
+	if not groups:
 		raise ValueError("task-name must contain at least one suite name")
-	seen: set[str] = set()
-	unique: list[str] = []
+	return groups
+
+
+def _tbt_limit_key(task_name: str) -> tuple[float, ...]:
+	"""用例配置里全部 tbt_limit_s,升序后用来比较哪一组门限更小."""
+	config_path = resolve_task_config_path(task_name)
+	if not config_path.is_file():
+		raise FileNotFoundError(
+			f"config file not found: {config_path} "
+			f"(expected {task_name}/task_config.json under {TEST_CASES_DIR})"
+		)
+	config = load_task_config(config_path)
+	tasks = config.get("tasks")
+	if not isinstance(tasks, list) or not tasks:
+		raise ValueError(f"missing non-empty tasks list in {config_path}")
+	limits: list[float] = []
+	for task in tasks:
+		if not isinstance(task, Mapping) or "tbt_limit_s" not in task:
+			raise ValueError(
+				f"task entry in {config_path} is missing tbt_limit_s"
+			)
+		limits.append(float(task["tbt_limit_s"]))
+	return tuple(sorted(limits))
+
+
+def _group_compute_time_case(task_name: str, clos_baseline: str) -> str:
+	"""组内某个目录对应的 Clos 计算时间用例."""
+	if _parse_clos_case_name(task_name) is not None:
+		return task_name
+	return _clos_case_name(task_name, clos_baseline)
+
+
+def _select_group_compute_time_case(
+	names: Sequence[str],
+	clos_baseline: str,
+) -> str:
+	"""选出组内 TBT SLO 最小的成员所对应的 Clos 用例."""
+	ranked: list[tuple[tuple[float, ...], str]] = []
 	for name in names:
-		if name in seen:
-			raise ValueError(f"duplicate task suite name {name!r}")
-		seen.add(name)
-		resolve_task_dir(name)
-		unique.append(name)
-	return unique
+		ranked.append(
+			(
+				_tbt_limit_key(name),
+				_group_compute_time_case(name, clos_baseline),
+			)
+		)
+	best_key = min(key for key, _case in ranked)
+	cases = {case for key, case in ranked if key == best_key}
+	if len(cases) > 1:
+		raise ValueError(
+			"task-name group has multiple Clos cases with the same minimum "
+			f"TBT limits {best_key}: {sorted(cases)}"
+		)
+	return cases.pop()
+
+
+def plan_task_suite_runs(
+	groups: Sequence[Sequence[str]],
+	clos_baseline: str,
+) -> list[TaskSuiteRun]:
+	"""展开分组.多成员组先跑计算时间来源,其余成员只读取该文件."""
+	seen: set[str] = set()
+	runs: list[TaskSuiteRun] = []
+
+	def add(run: TaskSuiteRun) -> None:
+		if run.task_name in seen:
+			raise ValueError(f"duplicate task suite name {run.task_name!r}")
+		seen.add(run.task_name)
+		resolve_task_dir(run.task_name)
+		runs.append(run)
+
+	for group in groups:
+		names = list(group)
+		if len(names) == 1:
+			add(TaskSuiteRun(names[0]))
+			continue
+		anchor = _select_group_compute_time_case(names, clos_baseline)
+		ordered = [anchor] + [name for name in names if name != anchor] if (
+			anchor in names
+		) else list(names)
+		print(
+			"计算时间组: "
+			+ ", ".join(names)
+			+ f" -> {anchor}"
+		)
+		for name in ordered:
+			if name == anchor:
+				add(TaskSuiteRun(name))
+			else:
+				add(
+					TaskSuiteRun(
+						name,
+						compute_time_case=anchor,
+						write_compute_time=False,
+					)
+				)
+	if not runs:
+		raise ValueError("task-name must contain at least one suite name")
+	return runs
+
+
+def parse_task_names(task_names: str) -> list[str]:
+	"""解析 --task-name,支持逗号分隔和括号分组的用例目录名."""
+	seen: set[str] = set()
+	names: list[str] = []
+	for group in parse_task_name_groups(task_names):
+		for name in group:
+			if name in seen:
+				raise ValueError(f"duplicate task suite name {name!r}")
+			seen.add(name)
+			resolve_task_dir(name)
+			names.append(name)
+	return names
 
 
 class AlgorithmRunOutput:
@@ -1081,6 +1242,149 @@ def _shared_clos_communication_times(
 			if not state.active:
 				_clos_complete_stage(state, clock)
 	return [_clos_task_times(state) for state in states]
+
+
+def _clos_v2_duration(flows: tuple[tuple[float, float], ...]) -> float:
+	"""阶段时长取各框对 data/bandwidth 的最大值,带宽是算法最终分配."""
+	elapsed = 0.0
+	for weight, volume in flows:
+		if volume <= 0.0:
+			continue
+		if weight <= 0.0:
+			return float("inf")
+		elapsed = max(elapsed, volume / weight)
+	return elapsed
+
+
+@dataclass
+class _ClosV2Task:
+	"""单个实例在静态带宽、阶段对齐时间线上的进度."""
+
+	stages: tuple[tuple[str, float], ...]
+	index: int
+	layers_per_tbt: int
+	ka_in_ttft: bool
+	fa_done: int = 0
+	t_kp: float | None = None
+	t_pa: float | None = None
+	t_ka: float | None = None
+	t_first_tbt: float | None = None
+	t_comm: float | None = None
+	infinite: bool = False
+
+
+def _build_clos_v2_task(task: InferenceTask) -> _ClosV2Task:
+	if task.output_tokens is None or task.model_layers is None:
+		raise ValueError(
+			f"task {task.name!r} missing output_tokens or model_layers"
+		)
+	decode_steps = max(0, task.output_tokens - 1)
+	stages: list[tuple[str, float]] = []
+	for kind, pool_od in (
+		("kp", (PoolKind.K, PoolKind.P)),
+		("pa", (PoolKind.P, PoolKind.A)),
+		("ka", (PoolKind.K, PoolKind.A)),
+	):
+		flows = _clos_stage_flows(task, pool_od)
+		if flows:
+			stages.append((kind, _clos_v2_duration(flows)))
+	fa_flows = _clos_stage_flows(task, (PoolKind.F, PoolKind.A))
+	fa_count = task.model_layers * decode_steps if fa_flows else 0
+	if fa_count:
+		fa_one = _clos_v2_duration(fa_flows)
+		stages.extend(("fa", fa_one) for _ in range(fa_count))
+	return _ClosV2Task(
+		stages=tuple(stages),
+		index=0,
+		layers_per_tbt=task.model_layers,
+		ka_in_ttft=task._ka_in_ttft(),
+	)
+
+
+def _clos_v2_record(state: _ClosV2Task, kind: str, done_at: float) -> None:
+	if kind == "kp":
+		state.t_kp = done_at
+	elif kind == "pa":
+		state.t_pa = done_at
+	elif kind == "ka":
+		state.t_ka = done_at
+	elif kind == "fa":
+		state.fa_done += 1
+		if (
+			state.t_first_tbt is None
+			and state.fa_done >= state.layers_per_tbt
+		):
+			state.t_first_tbt = done_at
+
+
+def _clos_v2_task_times(state: _ClosV2Task) -> tuple[float, float, float]:
+	"""返回 (ttft_comm, 第一次 TBT 通信, 全部通信完成时刻)."""
+	if state.infinite or state.t_comm is None:
+		return (float("inf"), float("inf"), float("inf"))
+	if state.t_pa is None:
+		state.t_pa = 0.0 if state.t_kp is None else state.t_kp
+	if state.t_ka is None:
+		state.t_ka = state.t_pa
+	ttft_comm = state.t_ka if state.ka_in_ttft else state.t_pa
+	tbt_start = state.t_ka if state.ka_in_ttft else state.t_pa
+	if state.t_first_tbt is None:
+		tbt_comm = 0.0 if state.ka_in_ttft else state.t_ka - state.t_pa
+	else:
+		tbt_comm = state.t_first_tbt - tbt_start
+	if -1e-9 < tbt_comm < 0.0:
+		tbt_comm = 0.0
+	return (ttft_comm, tbt_comm, state.t_comm)
+
+
+def _shared_clos_communication_times_v2(
+	tasks: Sequence[InferenceTask],
+) -> list[tuple[float, float, float]]:
+	"""
+	所有实例从 t=0 按 KP、PA、KA、逐次 FA 推进.
+
+	每轮同时跑仍有剩余阶段的实例.阶段时长是最终分配带宽下的
+	data/bandwidth,等待时不改带宽.该阶段是实例最后一阶段时,
+	完成时刻用自己的结束时间;否则记本轮最慢实例的结束时间,
+	下一阶段从该时刻开始.FA 重复 model_layers × (output_tokens - 1) 次.
+	"""
+	states = [_build_clos_v2_task(task) for task in tasks]
+	for state in states:
+		if not state.stages:
+			state.t_comm = 0.0
+	clock = 0.0
+	max_steps = 1 + sum(len(state.stages) for state in states)
+	steps = 0
+	while True:
+		running = [
+			state
+			for state in states
+			if state.t_comm is None and not state.infinite
+		]
+		if not running:
+			break
+		steps += 1
+		if steps > max_steps:
+			raise RuntimeError("Clos V2 timing did not converge")
+		durations = [state.stages[state.index][1] for state in running]
+		barrier_dt = max(durations)
+		barrier = clock + barrier_dt
+		for state, duration in zip(running, durations, strict=True):
+			kind, _duration = state.stages[state.index]
+			is_last = state.index + 1 == len(state.stages)
+			own_end = clock + duration
+			if is_last and math.isfinite(duration):
+				_clos_v2_record(state, kind, own_end)
+				state.t_comm = own_end
+			elif not math.isfinite(barrier):
+				state.infinite = True
+				state.t_comm = float("inf")
+			else:
+				_clos_v2_record(state, kind, barrier)
+			state.index += 1
+		if not math.isfinite(barrier):
+			break
+		clock = barrier
+	return [_clos_v2_task_times(state) for state in states]
 
 
 @dataclass(frozen=True)
@@ -3322,8 +3626,11 @@ class Topology:
 		"""
 		有效 TPS = 各实例有效 TPS 之和.
 
-		Clos 用共享最上层带宽的并行时间线;OXC/Uniform 仍按各框对
-		data/bandwidth 独立计时.端到端换算与门限判断不变.
+		Clos 当前调用 V1 `_compute_effective_tps_shared_clos`,
+		按权重分享最上层带宽.V2 `_compute_effective_tps_shared_clos_v2`
+		仍保留:用最终分配带宽,非最后阶段对齐到本轮最慢实例.
+		OXC/Uniform 仍按各框对 data/bandwidth 独立计时.
+		端到端换算与门限判断不变.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
 		if self.is_clos_source_run:
@@ -3409,8 +3716,26 @@ class Topology:
 		)
 
 	def _compute_effective_tps_shared_clos(self) -> EffectiveTpsResult:
-		"""实例同时开始,按权重分享 Clos 最上层带宽后的完成时间与 TPS."""
+		"""V1: 实例同时开始,按权重分享 Clos 最上层带宽后的完成时间与 TPS."""
 		tasks = tuple(self.iter_tasks())
+		comm_times = _shared_clos_communication_times(
+			tasks,
+			capacity_gbps=CLOS_SHARED_BANDWIDTH_GBPS,
+		)
+		return self._effective_tps_from_comm_times(tasks, comm_times)
+
+	def _compute_effective_tps_shared_clos_v2(self) -> EffectiveTpsResult:
+		"""V2: 最终分配带宽,非最后阶段对齐到本轮最慢实例后的完成时间与 TPS."""
+		tasks = tuple(self.iter_tasks())
+		comm_times = _shared_clos_communication_times_v2(tasks)
+		return self._effective_tps_from_comm_times(tasks, comm_times)
+
+	def _effective_tps_from_comm_times(
+		self,
+		tasks: tuple[InferenceTask, ...],
+		comm_times: Sequence[tuple[float, float, float]],
+	) -> EffectiveTpsResult:
+		"""把各实例的 (ttft_comm, tbt_comm, t_comm) 换成有效 TPS."""
 		for task in tasks:
 			if (
 				task.ttft_limit_s is None
@@ -3422,10 +3747,6 @@ class Topology:
 					f"task {task.name!r} missing ttft_limit_s, tbt_limit_s, "
 					f"output_tokens or batch_size for effective TPS"
 				)
-		comm_times = _shared_clos_communication_times(
-			tasks,
-			capacity_gbps=CLOS_SHARED_BANDWIDTH_GBPS,
-		)
 		details: list[TaskTpsDetail] = []
 		satisfying_tokens = 0
 		max_instance_time_s = 0.0
@@ -3995,6 +4316,8 @@ def run_task_suite(
 	clos_baseline: str = "clos",
 	profile: bool = False,
 	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
+	compute_time_case: str | None = None,
+	write_compute_time: bool = True,
 ) -> Path:
 	"""读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
 	from contextlib import nullcontext
@@ -4035,14 +4358,21 @@ def run_task_suite(
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
 			topo.is_clos_source_run = is_clos_source_run
-			if not is_clos_source_run:
-				compute_source_case, compute_time_path = (
-					resolve_clos_compute_time_source(
-						task_name,
-						clos_baseline,
+			if compute_time_case is not None or not is_clos_source_run:
+				if compute_time_case is not None:
+					compute_source_case = compute_time_case
+					compute_time_path = resolve_compute_time_output_path(
+						compute_time_case,
 						t_mode,
 					)
-				)
+				else:
+					compute_source_case, compute_time_path = (
+						resolve_clos_compute_time_source(
+							task_name,
+							clos_baseline,
+							t_mode,
+						)
+					)
 				load_compute_times(
 					topo,
 					source_case=compute_source_case,
@@ -4065,7 +4395,7 @@ def run_task_suite(
 				run_oxc_inter_frame_connection(topo)
 			else:
 				run_uniform_inter_frame_connection(topo)
-			if is_clos_source_run:
+			if is_clos_source_run and write_compute_time:
 				if clos_case is None:
 					raise RuntimeError(
 						f"failed to parse Clos source case {task_name!r}"
@@ -4141,8 +4471,9 @@ def main() -> None:
 		required=True,
 		metavar="NAME[,NAME...]",
 		help=(
-			"用例目录名(必填),多个用逗号分隔;依次独立运行各 "
-			"{project_root}/test_cases/{NAME}/task_config.json"
+			"用例目录名(必填),多个用逗号分隔."
+			"括号内为一组,例如 a,b,(c,d),组内共用 TBT SLO 最小的 "
+			"Clos 用例的计算时间.PowerShell 下给整段参数加引号"
 		),
 	)
 	parser.add_argument(
@@ -4193,15 +4524,20 @@ def main() -> None:
 		instrument_topology(Topology)
 		get_session().enable()
 
-	task_names = parse_task_names(args.task_name)
-	for task_name in task_names:
+	runs = plan_task_suite_runs(
+		parse_task_name_groups(args.task_name),
+		args.clos_baseline,
+	)
+	for run in runs:
 		run_task_suite(
-			task_name,
+			run.task_name,
 			mode=args.mode,
 			t_mode=args.t_mode,
 			clos_baseline=args.clos_baseline,
 			profile=profile,
 			data_volume_scheme=args.data_volume_scheme,
+			compute_time_case=run.compute_time_case,
+			write_compute_time=run.write_compute_time,
 		)
 
 

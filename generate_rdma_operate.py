@@ -125,7 +125,7 @@ def _write_phase(
 			"Type:rdma_send, "
 			f"src_node:{src_node}, src_port:0, "
 			f"dst_node:{dst_node}, dst_port:0, "
-			f"priority:{priority}, msg_len:{int(msg_len*0.5)}\n"
+			f"priority:{priority}, msg_len:{int(msg_len)}\n"
 		)
 
 
