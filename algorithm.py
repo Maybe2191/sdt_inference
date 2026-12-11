@@ -37,6 +37,8 @@ from task import (
 	TaskInstanceTiming,
 	instance_timing_from_ttft_tbt,
 	max_limit_instance_time_s,
+	set_stage_forward_delay_s,
+	stage_forward_delay_s,
 	task_instance_time_s_map,
 )
 
@@ -45,8 +47,8 @@ BANDWIDTH_EPS = 1e-12
 SWITCH_CARD_PORT_END = 512
 ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
-ALPHA_TTFT = 0.5839
-ALPHA_TBT = 0.5839
+ALPHA_TTFT = 0.1126
+ALPHA_TBT = 0.1126
 UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -65,7 +67,6 @@ CLOS_SHARED_BANDWIDTH_GBPS = (
 	CLOS_SHARED_UPLINK_COUNT * DEFAULT_SWITCH_BANDWIDTH
 )
 _CLOS_REMAINING_EPS_GB = 1e-6
-
 
 class TorchDTypeBytes(Enum):
 	"""PyTorch 元素类型对应的字节数."""
@@ -1178,8 +1179,22 @@ def _clos_task_times(state: _ClosTaskSim) -> tuple[float, float, float]:
 		tbt_comm = state.t_first_tbt - tbt_start
 	if -1e-9 < tbt_comm < 0.0:
 		tbt_comm = 0.0
-	return (ttft_comm, tbt_comm, state.t_comm)
-
+	delay = stage_forward_delay_s()
+	had = {kind: bool(flows) for kind, flows in state.prefix}
+	ttft_stages = int(had["kp"]) + int(had["pa"])
+	if state.ka_in_ttft:
+		ttft_stages += int(had["ka"])
+	ttft_comm += ttft_stages * delay
+	if state.t_first_tbt is None:
+		tbt_stages = 0 if state.ka_in_ttft else int(had["ka"])
+	else:
+		tbt_stages = 0 if state.ka_in_ttft else int(had["ka"])
+		tbt_stages += state.layers_per_tbt
+	tbt_comm += tbt_stages * delay
+	total_stages = (
+			int(had["kp"]) + int(had["pa"]) + int(had["ka"]) + state.fa_total
+	)
+	return (ttft_comm, tbt_comm, state.t_comm + total_stages * delay)
 
 def _shared_clos_communication_times(
 	tasks: Sequence[InferenceTask],
@@ -2359,7 +2374,7 @@ class Topology:
 		)
 		self._restore_task_state(task_snapshot)
 		marginal_benefit = (
-			(after_tps - before_tps_state.effective_tps) / (len(cluster) * 400.0)
+			(after_tps - before_tps_state.effective_tps) / (len(cluster) * DEFAULT_SWITCH_BANDWIDTH)
 		)
 		return (
 			marginal_benefit,
@@ -2779,6 +2794,11 @@ class Topology:
 			pool_od,
 			(),
 		)
+		if (
+			math.isfinite(updated_stage_latency_s)
+			and updated_stage_latency_s > 0.0
+		):
+			updated_stage_latency_s += stage_forward_delay_s()
 		updated_ttft, updated_tbt = info.task.ttft_tbt_after_stage_latency_change(
 			pool_od,
 			updated_stage_latency_s,
@@ -4515,7 +4535,16 @@ def main() -> None:
 		action="store_true",
 		help="采集各用例 wall clock 与 Topology 热点函数耗时,写入对应用例输出文件末尾",
 	)
+	parser.add_argument(
+		"--stage-forward-delay-ns",
+		type=float,
+		default=120.0,
+		help=(
+			"对所有通信阶段通信时延增加的交换机的转发时延补偿"
+		),
+	)
 	args = parser.parse_args()
+	set_stage_forward_delay_s(args.stage_forward_delay_ns * 1e-9)
 
 	profile = args.profile
 	if profile:

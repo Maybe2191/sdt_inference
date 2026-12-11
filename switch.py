@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 	from algorithm import LinkBandwidthAllocation, LinkBandwidthAllocationQueue
 
 import numpy as np
-
-DEFAULT_SWITCH_BANDWIDTH = 400.0
+BW_USAGE = 0.75
+DEFAULT_SWITCH_BANDWIDTH = 400.0 * BW_USAGE
 
 
 @dataclass(frozen=True)

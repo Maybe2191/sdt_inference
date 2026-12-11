@@ -16,7 +16,16 @@ DEFAULT_LOGIT_A: float = 0.1
 DEFAULT_LOGIT_DENOM_SCALE: float = 0.08
 DEFAULT_FRAME_NODE_MODULUS: int = 64  # 默认 cards_per_frame,兼容旧引用.
 DEFAULT_SLO_T_DEGRADATION_FACTOR: float = 1.0
+STAGE_FORWARD_DELAY_S: float = 120 * 1 * 1e-9
 
+def set_stage_forward_delay_s(delay_s: float) -> None:
+	global STAGE_FORWARD_DELAY_S
+	if delay_s < 0 or not math.isfinite(delay_s):
+		raise ValueError("delay_s must be finite")
+	STAGE_FORWARD_DELAY_S = delay_s
+
+def stage_forward_delay_s() -> float:
+	return STAGE_FORWARD_DELAY_S
 
 class InstanceTimeMode(Enum):
 	"""实例时间 t 的计算模式."""
@@ -366,7 +375,9 @@ def _stage_latency_s(
 		if bw_f <= 0.0:
 			return float("inf")
 		best = max(best, dv_f / bw_f)
-	return best if has_flow else 0.0
+	if not has_flow:
+		return 0.0
+	return best + STAGE_FORWARD_DELAY_S
 
 
 def _stage_latency_after_bandwidth_deltas_s(
@@ -378,21 +389,27 @@ def _stage_latency_after_bandwidth_deltas_s(
 	unchanged_latency_s: float,
 ) -> float:
 	"""基于未变化边最大值，仅计算增量边生效后的 stage latency."""
+	if math.isinf(unchanged_latency_s):
+		return float("inf")
 	dv_inner = data_volume.get(pool_od, {})
 	bw_inner = bandwidth.get(pool_od, {})
 	best = unchanged_latency_s
+	has_flow = best > 0.0
 	for frame_pair, ideal_share in ideal_bandwidth_shares.items():
 		dv = dv_inner.get(frame_pair, 0.0)
 		dv_f = float(dv)
 		if dv_f <= 0.0:
 			continue
+		has_flow = True
 		bw_f = float(bw_inner.get(frame_pair, 0.0))
 		if frame_pair in bw_inner:
 			bw_f += float(ideal_share) * share_scale
 		if bw_f <= 0.0:
 			return float("inf")
 		best = max(best, dv_f / bw_f)
-	return best
+	if not has_flow:
+		return 0.0
+	return best + STAGE_FORWARD_DELAY_S
 
 
 def compute_ttft_tbt_from_bandwidth(
