@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "scheme": "scheme1",
+  "scheduling": "ttft-priority",
+  "local_traffic": "include",
+  "assumptions": [
+    "Clos 4x96 cards, 3:1; OXC 5x64 cards, 1:1; original placements retained.",
+    "Fixed OXC 82/430 circuits; no OXC reoptimization or switching.",
+    "Same frozen compute times; alpha=0.1126 calibration is not a hardware measurement.",
+    "Communication-window model; compute time is added after communication simulation.",
+    "Nonblocking Clos core; per-card 8x300 Gb/s TX/RX; fluid scheduling.",
+    "Original EP fields retained: only Clos 32K task has explicit EP volume.",
+    "Single-flow FA serializations are collapsed; repeated forwarding delay is compensated."
+  ],
+  "results": [
+    {
+      "topology": "clos",
+      "case": "set2_qwen_96NPU",
+      "topology_config": {
+        "num_frames": 4,
+        "cards_per_frame": 96,
+        "convergence_ratio": "3:1"
+      },
+      "case_sha256": "f9a548552ad85d57080663d00c3b57a18f1022b27c970e364896308feaf0f568",
+      "cross_forward_delay_ns": 520,
+      "local_forward_delay_ns": 119.99999999999999,
+      "fixed_compute_sha256": "b40a883d6babb52ef96dd60b427fe613af2f9e62bb188d3351152e8ef0a6352d",
+      "uplink_ports_per_frame": 256,
+      "link_gbps": 300.0,
+      "fixed_links": {},
+      "ep_volume_gb_per_layer": {
+        "qwen3_235B_A22B_1": 0.0018891145216,
+        "qwen3_235B_A22B_2": 0.0
+      },
+      "stage_end_s": {
+        "qwen3_235B_A22B_1": [
+          0.00010456888576000002,
+          0.0024168863470933337,
+          0.0024168863470933337,
+          0.05355789161096533
+        ],
+        "qwen3_235B_A22B_2": [
+          2.1329777152000002e-05,
+          0.0005998991424853334,
+          0.0005998991424853334,
+          0.0005998991424853334
+        ]
+      },
+      "effective_tps": 4364859.7281836765,
+      "satisfying_tokens": 64000,
+      "max_instance_time_s": 0.45387166996084993,
+      "task_details": [
+        {
+          "task_name": "qwen3_235B_A22B_1",
+          "ttft_s": 0.0032370407721922048,
+          "tbt_s": 0.0004510857149035611,
+          "instance_time_s": 0.45387166996084993,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 70504.51067536393
+        },
+        {
+          "task_name": "qwen3_235B_A22B_2",
+          "ttft_s": 0.007451642535189989,
+          "tbt_s": 0.0,
+          "instance_time_s": 0.007451642535189989,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 4294355.217508312
+        }
+      ]
+    },
+    {
+      "topology": "oxc",
+      "case": "set2_qwen",
+      "topology_config": {
+        "num_frames": 5,
+        "cards_per_frame": 64,
+        "convergence_ratio": "1:1"
+      },
+      "case_sha256": "98b794f7b0c67d2c03a18d2ce4eba7fa46026d2704c4739004838034ced36dc0",
+      "cross_forward_delay_ns": 120,
+      "local_forward_delay_ns": 119.99999999999999,
+      "fixed_compute_sha256": "b40a883d6babb52ef96dd60b427fe613af2f9e62bb188d3351152e8ef0a6352d",
+      "uplink_ports_per_frame": 512,
+      "link_gbps": 300.0,
+      "fixed_links": {
+        "0-1": 430,
+        "2-3": 82,
+        "3-4": 430,
+        "0-2": 82
+      },
+      "ep_volume_gb_per_layer": {
+        "qwen3_235B_A22B_1": 0.0,
+        "qwen3_235B_A22B_2": 0.0
+      },
+      "stage_end_s": {
+        "qwen3_235B_A22B_1": [
+          0.0002599884366298537,
+          0.002572305897963187,
+          0.002572305897963187,
+          0.002572305897963187
+        ],
+        "qwen3_235B_A22B_2": [
+          6.508710915746343e-05,
+          0.0006432564744907968,
+          0.0006432564744907968,
+          0.0006432564744907968
+        ]
+      },
+      "effective_tps": 4348940.002381666,
+      "satisfying_tokens": 64000,
+      "max_instance_time_s": 0.40288608424784783,
+      "task_details": [
+        {
+          "task_name": "qwen3_235B_A22B_1",
+          "ttft_s": 0.003392460323062058,
+          "tbt_s": 0.00039989351744222797,
+          "instance_time_s": 0.40288608424784783,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 79426.91805734896
+        },
+        {
+          "task_name": "qwen3_235B_A22B_2",
+          "ttft_s": 0.007494999867195452,
+          "tbt_s": 0.0,
+          "instance_time_s": 0.007494999867195452,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 4269513.084324317
+        }
+      ]
+    }
+  ],
+  "clos_gain_percent": 0.3660599086971139
+}

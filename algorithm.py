@@ -409,8 +409,12 @@ def _select_group_compute_time_case(
 def plan_task_suite_runs(
 	groups: Sequence[Sequence[str]],
 	clos_baseline: str,
+	*,
+	compute_time_case: str | None = None,
 ) -> list[TaskSuiteRun]:
-	"""展开分组.多成员组先跑计算时间来源,其余成员只读取该文件."""
+	"""展开用例。指定计算时间来源时，各成员均只读；否则按分组选标定用例。"""
+	if compute_time_case is not None:
+		resolve_task_dir(compute_time_case)
 	seen: set[str] = set()
 	runs: list[TaskSuiteRun] = []
 
@@ -423,6 +427,12 @@ def plan_task_suite_runs(
 
 	for group in groups:
 		names = list(group)
+		if compute_time_case is not None:
+			for name in names:
+				add(TaskSuiteRun(
+					name, compute_time_case=compute_time_case, write_compute_time=False
+				))
+			continue
 		if len(names) == 1:
 			add(TaskSuiteRun(names[0]))
 			continue
@@ -1444,6 +1454,12 @@ class Topology:
 	link_allocation_top_k: int = 10
 	instance_time_mode: InstanceTimeMode = InstanceTimeMode.ACTUAL
 	is_clos_source_run: bool = False
+	has_fixed_compute_times: bool = field(default=False, init=False)
+	communication_model: str = "legacy"
+	port_scheduling: str = "ttft-priority"
+	port_include_local: bool = False
+	port_local_delay_s: float = 120e-9
+	port_stage_end_s: dict[str, tuple[float, ...]] = field(default_factory=dict, init=False)
 	task_instance_time_s: dict[str, TaskInstanceTiming] = field(default_factory=dict)
 	switch_ports_to_cards: int = SWITCH_CARD_PORT_END
 	switch_oxc_ports: int = SWITCH_CARD_PORT_END
@@ -1573,7 +1589,7 @@ class Topology:
 		ttft_comm_s: float,
 	) -> float:
 		"""通信时间转为端到端完成时间."""
-		if self.is_clos_source_run:
+		if self.is_clos_source_run and not self.has_fixed_compute_times:
 			if ALPHA_TTFT <= 0.0 or ALPHA_TBT <= 0.0:
 				raise ValueError(
 					"ALPHA_TTFT and ALPHA_TBT must be positive, got "
@@ -1593,7 +1609,7 @@ class Topology:
 		tbt_comm_s: float,
 	) -> tuple[float, float]:
 		"""将阶段通信时间转换为用于 SLO 的阶段端到端时间."""
-		if self.is_clos_source_run:
+		if self.is_clos_source_run and not self.has_fixed_compute_times:
 			if ALPHA_TTFT <= 0.0 or ALPHA_TBT <= 0.0:
 				raise ValueError(
 					"ALPHA_TTFT and ALPHA_TBT must be positive, got "
@@ -3653,9 +3669,39 @@ class Topology:
 		端到端换算与门限判断不变.
 		单实例有效 TPS = tokens / 实例自身时间;不满足门限则为 0.
 		"""
+		if self.communication_model == "port-shared":
+			return self._compute_effective_tps_port_shared()
+		if self.communication_model != "legacy":
+			raise ValueError(f"unknown communication model {self.communication_model!r}")
 		if self.is_clos_source_run:
 			return self._compute_effective_tps_shared_clos()
 		return self._compute_effective_tps_allocated()
+
+	def _compute_effective_tps_port_shared(self) -> EffectiveTpsResult:
+		"""按有向端口重放固定布放/布线,计算时间必须在运行前冻结."""
+		from port_scheduler import build_workloads, simulate
+
+		if not self.has_fixed_compute_times:
+			raise ValueError("port-shared requires fixed compute times; use --compute-time-case")
+		if self.instance_time_mode != InstanceTimeMode.ACTUAL:
+			raise ValueError("port-shared supports --t-mode actual only")
+		rates = {switch.bandwidth for frame in self.iter_frames() for switch in frame.switches}
+		if len(rates) != 1:
+			raise ValueError("port-shared requires a homogeneous physical link rate")
+		tasks = tuple(self.iter_tasks())
+		workloads, capacities = build_workloads(
+			tasks, kind="clos" if self.is_clos_source_run else "oxc",
+			frame_ids=tuple(self.frames), uplink_ports=self.switch_oxc_ports,
+			link_gbps=next(iter(rates)),
+			circuits=None if self.is_clos_source_run else self._count_inter_frame_links_by_pair(),
+			cross_delay_s=stage_forward_delay_s(), local_delay_s=self.port_local_delay_s,
+			include_local=self.port_include_local,
+		)
+		timings = simulate(workloads, capacities, self.port_scheduling)
+		self.port_stage_end_s = {task.name: timing.stage_end_s for task, timing in zip(tasks, timings)}
+		return self._effective_tps_from_comm_times(
+			tasks, [(t.ttft_s, t.tbt_s, t.total_s) for t in timings]
+		)
 
 	def _compute_effective_tps_allocated(self) -> EffectiveTpsResult:
 		"""各框对用自己的分配带宽计算 data/bandwidth."""
@@ -4215,6 +4261,7 @@ def write_clos_compute_times(
 		"source_case": source_case,
 		"source_baseline": clos_baseline,
 		"t_mode": t_mode,
+		"stage_forward_delay_ns": stage_forward_delay_s() * 1e9,
 		"tasks": task_payload,
 	}
 	output_path.write_text(
@@ -4230,8 +4277,8 @@ def load_compute_times(
 	source_case: str,
 	input_path: Path,
 	t_mode: str,
-) -> None:
-	"""读取 Clos 计算时间 JSON 并绑定到当前拓扑中的同名实例."""
+) -> float | None:
+	"""读取并绑定同名实例的计算时间，返回标定时的转发补偿（如果有记录）."""
 	if not input_path.is_file():
 		raise FileNotFoundError(
 			f"Clos compute-time file not found: {input_path}. Run "
@@ -4299,6 +4346,8 @@ def load_compute_times(
 			f"expected {sorted(expected_schemes)}, got "
 			f"{payload.get('data_volume_scheme')!r}"
 		)
+	baseline_delay_ns = payload.get("stage_forward_delay_ns")
+	staged_compute_times: list[tuple[InferenceTask, float, float]] = []
 	for task in topo.iter_tasks():
 		entry = task_payload.get(task.name)
 		if not isinstance(entry, Mapping):
@@ -4324,8 +4373,12 @@ def load_compute_times(
 				f"{ttft_compute_time_s!r}, {tbt_compute_time_s!r} "
 				f"in {input_path}"
 			)
+		staged_compute_times.append((task, ttft_compute_time_s, tbt_compute_time_s))
+	for task, ttft_compute_time_s, tbt_compute_time_s in staged_compute_times:
 		task.ttft_compute_time_s = ttft_compute_time_s
 		task.tbt_compute_time_s = tbt_compute_time_s
+	topo.has_fixed_compute_times = True
+	return baseline_delay_ns if isinstance(baseline_delay_ns, (int, float)) else None
 
 
 def run_task_suite(
@@ -4338,6 +4391,10 @@ def run_task_suite(
 	data_volume_scheme: str = DEFAULT_DATA_VOLUME_SCHEME,
 	compute_time_case: str | None = None,
 	write_compute_time: bool = True,
+	communication_model: str = "legacy",
+	port_scheduling: str = "ttft-priority",
+	port_include_local: bool = False,
+	port_local_delay_s: float = 120e-9,
 ) -> Path:
 	"""读取单个用例目录配置,建拓扑、跑框间建链并写入该目录下的输出文件."""
 	from contextlib import nullcontext
@@ -4367,6 +4424,7 @@ def run_task_suite(
 
 			run_output.write_line(f"拓扑已生成并写入: {topology_path.resolve()}")
 			run_output.write_line(f"数据量方案: {data_volume_scheme}")
+			run_output.write_line(f"阶段转发补偿: {stage_forward_delay_s() * 1e9:g} ns")
 
 			for entry in iter_task_entries(config):
 				task = build_task_from_entry(
@@ -4378,6 +4436,18 @@ def run_task_suite(
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
 			topo.is_clos_source_run = is_clos_source_run
+			topo.communication_model = communication_model
+			topo.port_scheduling = port_scheduling
+			topo.port_include_local = port_include_local
+			topo.port_local_delay_s = port_local_delay_s
+			if communication_model == "port-shared":
+				if compute_time_case is None or t_mode != "actual":
+					raise ValueError("port-shared requires --compute-time-case and --t-mode actual")
+				run_output.write_line(
+					f"通信模型: port-shared; scheduling={port_scheduling}; "
+					f"local_traffic={'include' if port_include_local else 'ignore'}; "
+					f"local_delay_ns={port_local_delay_s * 1e9:g}"
+				)
 			if compute_time_case is not None or not is_clos_source_run:
 				if compute_time_case is not None:
 					compute_source_case = compute_time_case
@@ -4393,7 +4463,7 @@ def run_task_suite(
 							t_mode,
 						)
 					)
-				load_compute_times(
+				baseline_delay_ns = load_compute_times(
 					topo,
 					source_case=compute_source_case,
 					input_path=compute_time_path,
@@ -4403,6 +4473,8 @@ def run_task_suite(
 					f"计算时间来源: {compute_time_path.resolve()} "
 					f"(requested_baseline={clos_baseline})"
 				)
+				if baseline_delay_ns is not None:
+					run_output.write_line(f"计算时间标定转发补偿: {baseline_delay_ns:g} ns")
 			topo.instance_time_mode = (
 				InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
 			)
@@ -4411,11 +4483,13 @@ def run_task_suite(
 				f"(task={task_name}, frames={num_frames}, "
 				f"cards_per_frame={cards_per_frame}, t_mode={t_mode}) ==="
 			)
-			if mode == "oxc":
+			if communication_model == "port-shared" and is_clos_source_run:
+				run_output.write_line("Clos: 每框独立收发预算,核心按无阻塞;不使用 OXC 配额分摊")
+			elif mode == "oxc":
 				run_oxc_inter_frame_connection(topo)
 			else:
 				run_uniform_inter_frame_connection(topo)
-			if is_clos_source_run and write_compute_time:
+			if is_clos_source_run and not topo.has_fixed_compute_times and write_compute_time:
 				if clos_case is None:
 					raise RuntimeError(
 						f"failed to parse Clos source case {task_name!r}"
@@ -4455,6 +4529,13 @@ def run_task_suite(
 					f"satisfies={detail.satisfies_limits}, tokens={detail.tokens}, "
 					f"effective_tps={detail.effective_tps:.6g}"
 				)
+				if communication_model == "port-shared":
+					ends = topo.port_stage_end_s[detail.task_name]
+					run_output.write_line(
+						"    port_stage_end_s (通信窗口累计完成时刻): "
+						+ ", ".join(f"{name}={value:.9g}" for name, value in zip(("kp", "pa", "ka", "fa"), ends))
+					)
+					continue
 				task = topo.task_at(detail.task_name)
 				if task is None:
 					continue
@@ -4466,12 +4547,13 @@ def run_task_suite(
 					f"ka={(ttft.ka_s + tbt.ka_s):.6g}s, af={tbt.af_s:.6g}s, "
 					f"fa={tbt.fa_s:.6g}s"
 				)
-			run_output.write_line(
-				"=== final bandwidth allocation by task / stage / pool pair ==="
-			)
-			for task in topo.iter_tasks():
-				for line in format_task_bandwidth_allocation_lines(task):
-					run_output.write_line(line)
+			if communication_model == "legacy":
+				run_output.write_line(
+					"=== final bandwidth allocation by task / stage / pool pair ==="
+				)
+				for task in topo.iter_tasks():
+					for line in format_task_bandwidth_allocation_lines(task):
+						run_output.write_line(line)
 
 		run_output.write_line(f"算法输出文件: {output_path.resolve()}")
 		if profile and perf_session.case_records:
@@ -4522,6 +4604,14 @@ def main() -> None:
 		),
 	)
 	parser.add_argument(
+		"--compute-time-case",
+		metavar="CASE",
+		help=(
+			"所有用例（含 Clos）读取 CASE 已生成的计算时间文件,"
+			"建链和评估使用同一份计算时间,本次运行不重新标定。"
+		),
+	)
+	parser.add_argument(
 		"--data-volume-scheme",
 		choices=DATA_VOLUME_SCHEME_CHOICES,
 		default=DEFAULT_DATA_VOLUME_SCHEME,
@@ -4530,6 +4620,13 @@ def main() -> None:
 			"scheme2 的 KA 计入 TBT; scheme3 与 scheme2 同数据量但 KA 计入 TTFT"
 		),
 	)
+	parser.add_argument("--communication-model", choices=("legacy", "port-shared"), default="legacy",
+		help="port-shared 按物理端口事件重放;需 --compute-time-case 冻结计算时间")
+	parser.add_argument("--port-scheduling", choices=("ttft-priority", "fair"), default="ttft-priority",
+		help="端口调度: TTFT 门限更小的任务优先,或全部任务按流量比例共享")
+	parser.add_argument("--port-local-traffic", choices=("ignore", "include"), default="ignore",
+		help="ignore 复现原框间流量口径;include 同时建模同框流量及端侧争用")
+	parser.add_argument("--local-forward-delay-ns", type=float, default=120.0)
 	parser.add_argument(
 		"--profile",
 		action="store_true",
@@ -4544,6 +4641,10 @@ def main() -> None:
 		),
 	)
 	args = parser.parse_args()
+	if args.communication_model == "port-shared" and (args.compute_time_case is None or args.t_mode != "actual"):
+		parser.error("port-shared requires --compute-time-case and --t-mode actual")
+	if not math.isfinite(args.local_forward_delay_ns) or args.local_forward_delay_ns < 0:
+		parser.error("--local-forward-delay-ns must be finite and nonnegative")
 	set_stage_forward_delay_s(args.stage_forward_delay_ns * 1e-9)
 
 	profile = args.profile
@@ -4556,6 +4657,7 @@ def main() -> None:
 	runs = plan_task_suite_runs(
 		parse_task_name_groups(args.task_name),
 		args.clos_baseline,
+		compute_time_case=args.compute_time_case,
 	)
 	for run in runs:
 		run_task_suite(
@@ -4567,6 +4669,10 @@ def main() -> None:
 			data_volume_scheme=args.data_volume_scheme,
 			compute_time_case=run.compute_time_case,
 			write_compute_time=run.write_compute_time,
+			communication_model=args.communication_model,
+			port_scheduling=args.port_scheduling,
+			port_include_local=args.port_local_traffic == "include",
+			port_local_delay_s=args.local_forward_delay_ns * 1e-9,
 		)
 
 

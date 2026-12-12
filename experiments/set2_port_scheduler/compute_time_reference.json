@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "alpha_ttft": 0.1126,
+  "alpha_tbt": 0.1126,
+  "data_volume_scheme": "scheme1",
+  "source_case": "set2_qwen_96NPU",
+  "source_baseline": "clos",
+  "t_mode": "actual",
+  "stage_forward_delay_ns": 120.00000000000001,
+  "tasks": {
+    "qwen3_235B_A22B_1": {
+      "communication_time_s": 0.05079482921140074,
+      "ttft_comm_s": 0.00010406737465194149,
+      "tbt_comm_s": 5.074150334008888e-05,
+      "ttft_compute_time_s": 0.000820154425098871,
+      "tbt_compute_time_s": 0.00039989351744222797,
+      "total_compute_time_s": 0.40031377834988463
+    },
+    "qwen3_235B_A22B_2": {
+      "communication_time_s": 0.0008694008406789996,
+      "ttft_comm_s": 0.0008694008406789996,
+      "tbt_comm_s": 0.0,
+      "ttft_compute_time_s": 0.006851743392704656,
+      "tbt_compute_time_s": 0.0,
+      "total_compute_time_s": 0.006851743392704656
+    }
+  }
+}

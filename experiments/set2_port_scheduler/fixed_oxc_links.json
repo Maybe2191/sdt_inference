@@ -1,0 +1,12 @@
+{
+  "source_commit": "bf7ea95d01ca5b124d6e1288dda07c9324364a2e",
+  "source_case": "set2_qwen",
+  "data_volume_scheme": "scheme1",
+  "description": "Recorded original OXC wiring, frozen before endpoint-capped replay. No reoptimization.",
+  "links": [
+    {"frame_a": 0, "frame_b": 1, "count": 430},
+    {"frame_a": 0, "frame_b": 2, "count": 82},
+    {"frame_a": 2, "frame_b": 3, "count": 82},
+    {"frame_a": 3, "frame_b": 4, "count": 430}
+  ]
+}
