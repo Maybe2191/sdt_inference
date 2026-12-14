@@ -1,10 +1,10 @@
-# set2_qwen：按物理端口复现 Clos / 固定布线 OXC 对比
+# set2_qwen：按物理端口比较 Clos、固定布线 OXC 和均匀拓扑
 
-本改动基于 `0914` 的 `bf7ea95d01ca5b124d6e1288dda07c9324364a2e`，将前次实验的临时计算方法接入 `algorithm.py`。复现目标为 Scheme1 下 Clos **4,365,143.20 TPS**、原布线 OXC **4,348,940.00 TPS**，差值 **+0.372578%**。数值由通信模型计算，未进行 NPU 实机测试。
+Scheme1 的三种拓扑共用按 240 ns 标定的 Clos 计算时间。忽略同框流量时，Clos 为 **4,351,084.31 TPS**，固定布线 OXC 为 **4,333,380.12 TPS**，均匀拓扑为 **4,039,038.78 TPS**。Clos 比固定布线 OXC 高 **0.408554%**。数值由通信模型计算，未进行 NPU 实机测试。
 
 ## 1. 保持的条件与比较边界
 
-| 项目 | Clos | OXC |
+| 项目 | Clos | OXC / 均匀 |
 |---|---|---|
 | 用例 | `set2_qwen_96NPU` | `set2_qwen` |
 | 框数、每框卡数 | 4 × 96 | 5 × 64 |
@@ -14,9 +14,9 @@
 | 每框收、发预算 | 各 76.8 Tb/s | 各 153.6 Tb/s |
 | 每卡收、发预算 | 各 8 × 300 = 2.4 Tb/s | 同左 |
 | 32 卡 A 池接收上限 | 76.8 Tb/s | 76.8 Tb/s |
-| 跨框转发补偿 | 520 ns/阶段 | 120 ns/阶段 |
-| 计算时间 | 读取同一份冻结快照 | 同左 |
-| 框间连接 | 核心按无阻塞；每框独立预算 | 固定原有 82 / 430 条光路 |
+| 跨框转发补偿 | 240 + 400 = 640 ns/阶段 | 240 ns/阶段 |
+| 计算时间 | 读取按 240 ns 标定的快照 | 同一份快照 |
+| 框间连接 | 核心按无阻塞；每框独立预算 | OXC 固定原有 82 / 430 条光路；均匀按现有逻辑限制每对最多 128 条 |
 
 保留仓库原始布放，不做等框数、等上联预算替换，也不执行新一轮布放搜索。Clos 的原始 8K P 位于框 1，A/F 位于框 2；它与此前讨论的“移动 32 张 P 到 A/F 同框”属于不同实验。该布放改动没有用于生成本次目标数值，因此没有加入本次复现。
 
@@ -54,7 +54,7 @@
 
 `FA` 次数由 `model_layers × (output_tokens − 1)` 推导，没有把 94、999 或两个任务硬编码进求解器。单流 FA 合并重复序列化并累加转发补偿，沿用产生目标数字的近似；多流 FA 保留逐层屏障。**合并 FA 时不逐层插入可被别的任务利用的转发空隙**，因此这仍是通信窗口近似，而不是完整的分层计算/通信时间线。没有实现按层 KV 就绪即传或计算通信重叠。
 
-计算时间从 `compute_time_reference.json` 读取，两个拓扑使用相同 SHA-256 的快照。网络变化只改变通信时间，不能再用 `communication / alpha` 重新反推计算时间。新模式在未加载固定计算时间时直接报错。
+标定使用原 Clos 带宽分配。建链搜索保留原有 120 ns 口径，以保持带宽分配可比；在固定的分配上，用 240 ns 重算各阶段通信时间，再按原有 α 推导 TTFT 和每步 TBT 的计算时间。三种拓扑读取同一份 `compute_time_reference.json`。Clos 的 400 ns 额外补偿只在最终跨框通信评估中生效。读取旧的 120 ns 标定文件时会提示重新生成。
 
 有效 TPS 继续使用仓库当前公式：
 
@@ -71,8 +71,9 @@
 |---|---|
 | `algorithm.py` | 增加 `--communication-model port-shared`、`--port-scheduling`、`--port-local-traffic`、`--local-forward-delay-ns`；`Topology.compute_effective_tps()` 接入新模拟器；保留此前 `--compute-time-case` 冻结计算时间修复；用累计阶段完成时刻输出新模型日志。 |
 | `port_scheduler.py` | `build_workloads()` 按卡、框、方向生成资源；`allocate_rates()` 执行优先级和渐进带宽分配；`simulate()` 在完成事件后重算速率，输出 TTFT、首步 TBT、完整通信时间。 |
-| `reproduce_set2_ports.py` | 固定 Scheme1、原布放、520/120 ns 和 OXC 布线，一条命令复现；输出配置哈希、计算时间哈希、光路矩阵、逐任务指标。 |
-| `experiments/set2_port_scheduler/compute_time_reference.json` | 保存前次 Scheme1/120 ns 标定的计算时间快照，避免本次运行重新标定。 |
+| `task.py` | 在带宽搜索、标定和评估之间临时切换阶段补偿，退出后恢复调用者的设置。 |
+| `reproduce_set2_ports.py` | 使用同一份快照评估三种拓扑，输出标定补偿和评估补偿、配置哈希、光路矩阵及逐任务指标。 |
+| `experiments/set2_port_scheduler/compute_time_reference.json` | 保存 Scheme1 按 240 ns 重新标定的计算时间。 |
 | `experiments/set2_port_scheduler/fixed_oxc_links.json` | 保存原 82/430 光路数量及来源提交。 |
 | `tests/test_port_scheduler.py` | 检查物理容量、共享端点、双向独立、事件释放、阶段依赖、FA 次数、KA 归属、冻结计算、SLO 门限和目标数字。 |
 | `results/set2_port_comparison*.json` | 两种同框通信口径的实跑输出。 |
@@ -84,7 +85,7 @@ if self.communication_model == "port-shared":
     return self._compute_effective_tps_port_shared()
 ```
 
-新方法将 `build_workloads(...) → simulate(...)` 的 `(ttft_s, tbt_s, total_s)` 交给现有 `_effective_tps_from_comm_times()`，沿用 SLO 筛选和各实例 TPS 求和。默认仍为 `legacy`，原运行命令继续走旧算法。
+新方法将 `build_workloads(...) → simulate(...)` 的 `(ttft_s, tbt_s, total_s)` 交给现有 `_effective_tps_from_comm_times()`，沿用 SLO 筛选和各实例 TPS 求和。默认通信模型仍为 `legacy`。两种模型的命令行默认评估补偿均按拓扑选择，`--stage-forward-delay-ns` 可以显式覆盖通信评估值。
 
 OXC 的原贪心建链收益函数没有改成这个新模型。普通 `algorithm.py` 的 OXC 路径是“原算法建链后，用新端口模型评估”；精确重现 82/430 原布线应使用专用复现入口，不能把新建链输出标为固定布线实验。
 
@@ -100,31 +101,36 @@ python -m unittest discover -s tests -v
 
 同一条复现命令支持 Windows PowerShell。可选 `--scheduling fair` 进行调度策略对照，输出时使用不同 `--output` 路径。
 
-| 计时口径 | Clos TPS | 固定布线 OXC TPS | Clos 相对差值 |
-|---|---:|---:|---:|
-| 原口径，忽略同框通信 | 4,365,143.195225 | 4,348,940.002382 | +0.372578% |
-| 计入同框通信 | 4,364,859.728184 | 4,348,940.002382 | +0.366060% |
+| 计时口径 | Clos TPS | 固定布线 OXC TPS | 均匀 TPS | Clos 相对 OXC |
+|---|---:|---:|---:|---:|
+| 忽略同框通信 | 4,351,084.312932 | 4,333,380.123310 | 4,039,038.779897 | +0.408554% |
+| 计入同框通信 | 4,350,894.156085 | 4,333,380.123310 | 4,039,038.779897 | +0.404166% |
 
 原口径的逐任务结果：
 
 | 拓扑 / 输入 | TTFT (ms) | 首步 TBT (ms) | 有效 TPS |
 |---|---:|---:|---:|
-| Clos / 8K | 7.451643 | 0 | 4,294,355.217508 |
-| Clos / 32K | 0.924723 | 0.945896 | 70,787.977717 |
-| 固定 OXC / 8K | 7.495000 | 0 | 4,269,513.084324 |
-| 固定 OXC / 32K | 3.392460 | 0.399894 | 79,426.918057 |
+| Clos / 8K | 7.453774 | 0 | 4,293,127.228167 |
+| Clos / 32K | 0.925789 | 1.046074 | 57,957.084765 |
+| 固定 OXC / 8K | 7.497131 | 0 | 4,268,299.259311 |
+| 固定 OXC / 32K | 3.393646 | 0.488791 | 65,080.864000 |
+| 均匀 / 8K | 8.051833 | 0 | 3,974,250.277845 |
+| 均匀 / 32K | 5.612453 | 0.488791 | 64,788.502052 |
 
 8K 的 TBT=0 来自该历史配置缺少 EP 量且冻结计算快照 TBT=0，不是实机 Decode 无耗时。Clos 的 32K TTFT 在忽略同框模式下较小，是因为该任务 P/A 同框部分被略去；应结合 `include` 模式看完整端侧争用。
 
-8K 的数值可以手工核验：KP=1.5981908852736 Gb、PA=44.3941912576 Gb；Clos 两阶段各取 76.8 Tb/s，通信约为 `20.809777 + 578.049365 + 2×0.520 = 599.899142 µs`。OXC 的 KP 受 82×300 Gb/s 限制，PA 受 A32 接收上限限制，通信为 `64.967109 + 578.049365 + 2×0.120 = 643.256474 µs`。两边加相同计算时间 6.851743393 ms，得到表中的 TTFT。
+8K 的 KP 和 PA 均跨框。Clos 的两段传输与补偿合计 `20.809777 + 578.049365 + 2×0.640 = 600.139142 µs`。固定 OXC 的 KP 受 82 条光路限制，两段合计 `64.967109 + 578.049365 + 2×0.240 = 643.496474 µs`。两边加相同的标定计算时间 6.853634831 ms，得到表中的 TTFT。
 
-若要将新模型用于其他已有用例，先有匹配方案的固定计算文件，再运行：
+专用复现入口直接用已提交的快照。用通用入口切换用例或数据量方案时，先运行第一条命令生成该方案的计算时间，再运行后三条。普通 OXC 入口会重新建链，固定 82/430 布线的对比请用专用入口。
 
 ```bash
-python algorithm.py --task-name set2_qwen_96NPU --mode oxc --t-mode actual --data-volume-scheme scheme1 --compute-time-case set2_qwen_96NPU --communication-model port-shared --port-scheduling ttft-priority --port-local-traffic include --stage-forward-delay-ns 520
+python algorithm.py --task-name set2_qwen_96NPU --mode oxc --t-mode actual --data-volume-scheme scheme1
+python algorithm.py --task-name set2_qwen_96NPU --mode oxc --t-mode actual --data-volume-scheme scheme1 --compute-time-case set2_qwen_96NPU --communication-model port-shared
+python algorithm.py --task-name set2_qwen --mode oxc --t-mode actual --data-volume-scheme scheme1 --compute-time-case set2_qwen_96NPU --communication-model port-shared
+python algorithm.py --task-name set2_qwen --mode uniform --t-mode actual --data-volume-scheme scheme1 --compute-time-case set2_qwen_96NPU --communication-model port-shared
 ```
 
-此命令读取 `test_cases/set2_qwen_96NPU/compute_time_actual.json`，不会写回标定文件；不存在时会报错。专用复现入口直接读取 `experiments` 中的快照，不需要预先执行标定命令。快照带有方案校验，不能把 Scheme1 标定文件直接当作其他方案的标定文件。
+第一条命令写入 `test_cases/set2_qwen_96NPU/compute_time_actual.json`，其余三条只读该文件。重新生成仓库里的 Scheme1 快照时，将该文件复制到 `experiments/set2_port_scheduler/compute_time_reference.json`。切换 Scheme2 或 Scheme3 时，将四条命令中的方案名一起修改，各方案分别标定。
 
 ## 5. 验证与适用范围
 

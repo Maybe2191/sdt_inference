@@ -1,4 +1,4 @@
-"""Reproduce the fixed-wiring set2_qwen Scheme1 comparison without recalibration."""
+"""Compare Clos, fixed OXC, and Uniform using the same set2_qwen Scheme1 calibration."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 import algorithm
-from task import set_stage_forward_delay_s, stage_forward_delay_s
+from task import using_stage_forward_delay_s
 from topology_builder import build_plane_mesh_topology
 
 ROOT = Path(__file__).resolve().parent
@@ -54,7 +54,8 @@ def install_fixed_links(topo: algorithm.Topology, links: dict[tuple[int, int], i
 
 
 def evaluate(kind: str, *, include_local: bool = False, scheduling: str = "ttft-priority") -> dict:
-    case = "set2_qwen_96NPU" if kind == "clos" else "set2_qwen"
+    is_clos = kind == "clos"
+    case = "set2_qwen_96NPU" if is_clos else "set2_qwen"
     config_path = ROOT / "test_cases" / case / "task_config.json"
     config = algorithm.load_task_config(config_path)
     topology = config["topology"]
@@ -63,26 +64,25 @@ def evaluate(kind: str, *, include_local: bool = False, scheduling: str = "ttft-
         topo.add_task(algorithm.build_task_from_entry(
             entry, cards_per_frame=topology["cards_per_frame"], data_volume_scheme="scheme1"))
     calibration = REFERENCE / "compute_time_reference.json"
-    algorithm.load_compute_times(topo, source_case="set2_qwen_96NPU",
-                                 input_path=calibration, t_mode="actual")
-    topo.is_clos_source_run = kind == "clos"
+    calibration_delay_ns = algorithm.load_compute_times(
+        topo, source_case="set2_qwen_96NPU", input_path=calibration, t_mode="actual")
+    topo.is_clos_source_run = is_clos
     topo.communication_model = "port-shared"
     topo.port_scheduling = scheduling
     topo.port_include_local = include_local
     if kind == "oxc":
         install_fixed_links(topo, read_fixed_links(REFERENCE / "fixed_oxc_links.json"))
-    delay_ns = 520 if kind == "clos" else 120
-    old_delay = stage_forward_delay_s()
-    try:
-        set_stage_forward_delay_s(delay_ns * 1e-9)
+    delay_ns = algorithm.default_evaluation_forward_delay_ns(is_clos)
+    with using_stage_forward_delay_s(delay_ns * 1e-9):
+        if kind == "uniform":
+            algorithm.run_uniform_inter_frame_connection(topo)
         result = topo.compute_effective_tps()
-    finally:
-        set_stage_forward_delay_s(old_delay)
     return {
         "topology": kind,
         "case": case,
         "topology_config": topology,
         "case_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+        "compute_calibration_delay_ns": calibration_delay_ns,
         "cross_forward_delay_ns": delay_ns,
         "local_forward_delay_ns": topo.port_local_delay_s * 1e9,
         "fixed_compute_sha256": hashlib.sha256(calibration.read_bytes()).hexdigest(),
@@ -96,16 +96,18 @@ def evaluate(kind: str, *, include_local: bool = False, scheduling: str = "ttft-
 
 
 def compare(*, include_local: bool = False, scheduling: str = "ttft-priority") -> dict:
-    results = [evaluate(k, include_local=include_local, scheduling=scheduling) for k in ("clos", "oxc")]
+    results = [evaluate(k, include_local=include_local, scheduling=scheduling)
+               for k in ("clos", "oxc", "uniform")]
     return {
         "schema_version": 1,
         "scheme": "scheme1",
         "scheduling": scheduling,
         "local_traffic": "include" if include_local else "ignore",
         "assumptions": [
-            "Clos 4x96 cards, 3:1; OXC 5x64 cards, 1:1; original placements retained.",
-            "Fixed OXC 82/430 circuits; no OXC reoptimization or switching.",
-            "Same frozen compute times; alpha=0.1126 calibration is not a hardware measurement.",
+            "Clos 4x96 cards, 3:1; OXC and Uniform 5x64 cards, 1:1; original placements retained.",
+            "Fixed OXC 82/430 circuits; Uniform uses the existing per-pair cap.",
+            "All topologies use the same 240 ns compute calibration and alpha=0.1126.",
+            "Cross-frame forwarding: Clos 240+400 ns; OXC and Uniform 240 ns.",
             "Communication-window model; compute time is added after communication simulation.",
             "Nonblocking Clos core; per-card 8x300 Gb/s TX/RX; fluid scheduling.",
             "Original EP fields retained: only Clos 32K task has explicit EP volume.",

@@ -37,9 +37,9 @@ from task import (
 	TaskInstanceTiming,
 	instance_timing_from_ttft_tbt,
 	max_limit_instance_time_s,
-	set_stage_forward_delay_s,
 	stage_forward_delay_s,
 	task_instance_time_s_map,
+	using_stage_forward_delay_s,
 )
 
 BANDWIDTH_UNIT = 10
@@ -49,6 +49,10 @@ ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
 ALPHA_TTFT = 0.1126
 ALPHA_TBT = 0.1126
+# 保留原 Clos 标定用的带宽分配搜索口径，独立设置反推计算时间的补偿。
+CLOS_CALIBRATION_SEARCH_DELAY_NS = 120.0
+COMPUTE_CALIBRATION_DELAY_NS = 240.0
+CLOS_EXTRA_FORWARD_DELAY_NS = 400.0
 UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -4139,7 +4143,7 @@ def write_clos_compute_times(
 	t_mode: str,
 ) -> Path | None:
 	"""
-	由 Clos 最终通信时间分别推导 TTFT/TBT 计算时间并写入 JSON.
+	用已分配的 Clos 带宽和 240 ns 反推 TTFT/TBT 计算时间并写入 JSON.
 
 	TTFT 计算时间按单次 TTFT 反推;TBT 计算时间按全部 decode 通信时间
 	反推后均摊到 output_tokens-1 次 TBT.
@@ -4154,7 +4158,8 @@ def write_clos_compute_times(
 	output_path = resolve_compute_time_output_path(source_case, t_mode)
 	derived: list[ClosComputeTimeDerivation] = []
 	for task in topo.iter_tasks():
-		ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+		with using_stage_forward_delay_s(COMPUTE_CALIBRATION_DELAY_NS * 1e-9):
+			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
 		ttft_comm_s = ttft.total_s()
 		tbt_comm_s = tbt.total_s(task.model_layers)
 		communication_time_s = task.instance_time_s(ttft, tbt)
@@ -4261,7 +4266,7 @@ def write_clos_compute_times(
 		"source_case": source_case,
 		"source_baseline": clos_baseline,
 		"t_mode": t_mode,
-		"stage_forward_delay_ns": stage_forward_delay_s() * 1e9,
+		"stage_forward_delay_ns": COMPUTE_CALIBRATION_DELAY_NS,
 		"tasks": task_payload,
 	}
 	output_path.write_text(
@@ -4277,8 +4282,8 @@ def load_compute_times(
 	source_case: str,
 	input_path: Path,
 	t_mode: str,
-) -> float | None:
-	"""读取并绑定同名实例的计算时间，返回标定时的转发补偿（如果有记录）."""
+) -> float:
+	"""读取并绑定按 240 ns 标定的同名实例计算时间，返回标定补偿。"""
 	if not input_path.is_file():
 		raise FileNotFoundError(
 			f"Clos compute-time file not found: {input_path}. Run "
@@ -4347,6 +4352,15 @@ def load_compute_times(
 			f"{payload.get('data_volume_scheme')!r}"
 		)
 	baseline_delay_ns = payload.get("stage_forward_delay_ns")
+	if not isinstance(baseline_delay_ns, (int, float)) or not math.isclose(
+		baseline_delay_ns, COMPUTE_CALIBRATION_DELAY_NS, rel_tol=0.0, abs_tol=1e-6
+	):
+		raise ValueError(
+			f"compute-time calibration delay mismatch in {input_path}: "
+			f"expected {COMPUTE_CALIBRATION_DELAY_NS:g} ns, got {baseline_delay_ns!r}. "
+			f"Regenerate with 'python algorithm.py --task-name {source_case} --mode oxc "
+			f"--t-mode {t_mode} --data-volume-scheme {next(iter(expected_schemes))}'."
+		)
 	staged_compute_times: list[tuple[InferenceTask, float, float]] = []
 	for task in topo.iter_tasks():
 		entry = task_payload.get(task.name)
@@ -4378,7 +4392,11 @@ def load_compute_times(
 		task.ttft_compute_time_s = ttft_compute_time_s
 		task.tbt_compute_time_s = tbt_compute_time_s
 	topo.has_fixed_compute_times = True
-	return baseline_delay_ns if isinstance(baseline_delay_ns, (int, float)) else None
+	return float(baseline_delay_ns)
+
+
+def default_evaluation_forward_delay_ns(is_clos: bool) -> float:
+	return COMPUTE_CALIBRATION_DELAY_NS + (CLOS_EXTRA_FORWARD_DELAY_NS if is_clos else 0.0)
 
 
 def run_task_suite(
@@ -4435,6 +4453,7 @@ def run_task_suite(
 				topo.add_task(task)
 			clos_case = _parse_clos_case_name(task_name)
 			is_clos_source_run = clos_case is not None and mode == "oxc"
+			calibrating = is_clos_source_run and compute_time_case is None and write_compute_time
 			topo.is_clos_source_run = is_clos_source_run
 			topo.communication_model = communication_model
 			topo.port_scheduling = port_scheduling
@@ -4473,8 +4492,7 @@ def run_task_suite(
 					f"计算时间来源: {compute_time_path.resolve()} "
 					f"(requested_baseline={clos_baseline})"
 				)
-				if baseline_delay_ns is not None:
-					run_output.write_line(f"计算时间标定转发补偿: {baseline_delay_ns:g} ns")
+				run_output.write_line(f"计算时间标定转发补偿: {baseline_delay_ns:g} ns")
 			topo.instance_time_mode = (
 				InstanceTimeMode.LIMIT if t_mode == "limit" else InstanceTimeMode.ACTUAL
 			)
@@ -4485,11 +4503,17 @@ def run_task_suite(
 			)
 			if communication_model == "port-shared" and is_clos_source_run:
 				run_output.write_line("Clos: 每框独立收发预算,核心按无阻塞;不使用 OXC 配额分摊")
+			elif calibrating:
+				run_output.write_line(
+					f"Clos 标定带宽搜索补偿: {CLOS_CALIBRATION_SEARCH_DELAY_NS:g} ns"
+				)
+				with using_stage_forward_delay_s(CLOS_CALIBRATION_SEARCH_DELAY_NS * 1e-9):
+					run_oxc_inter_frame_connection(topo)
 			elif mode == "oxc":
 				run_oxc_inter_frame_connection(topo)
 			else:
 				run_uniform_inter_frame_connection(topo)
-			if is_clos_source_run and not topo.has_fixed_compute_times and write_compute_time:
+			if calibrating:
 				if clos_case is None:
 					raise RuntimeError(
 						f"failed to parse Clos source case {task_name!r}"
@@ -4502,6 +4526,10 @@ def run_task_suite(
 					t_mode=t_mode,
 				)
 				if compute_time_path is not None:
+					topo.has_fixed_compute_times = True
+					run_output.write_line(
+						f"计算时间标定转发补偿: {COMPUTE_CALIBRATION_DELAY_NS:g} ns"
+					)
 					run_output.write_line(
 						f"计算时间已写入: {compute_time_path.resolve()}"
 					)
@@ -4635,9 +4663,9 @@ def main() -> None:
 	parser.add_argument(
 		"--stage-forward-delay-ns",
 		type=float,
-		default=120.0,
 		help=(
-			"对所有通信阶段通信时延增加的交换机的转发时延补偿"
+			"跨框通信转发总补偿，默认 Clos 640 ns、OXC/Uniform 240 ns；"
+			"Clos 的计算时间独立按 240 ns 标定"
 		),
 	)
 	args = parser.parse_args()
@@ -4645,7 +4673,10 @@ def main() -> None:
 		parser.error("port-shared requires --compute-time-case and --t-mode actual")
 	if not math.isfinite(args.local_forward_delay_ns) or args.local_forward_delay_ns < 0:
 		parser.error("--local-forward-delay-ns must be finite and nonnegative")
-	set_stage_forward_delay_s(args.stage_forward_delay_ns * 1e-9)
+	if args.stage_forward_delay_ns is not None and (
+		not math.isfinite(args.stage_forward_delay_ns) or args.stage_forward_delay_ns < 0
+	):
+		parser.error("--stage-forward-delay-ns must be finite and nonnegative")
 
 	profile = args.profile
 	if profile:
@@ -4660,20 +4691,25 @@ def main() -> None:
 		compute_time_case=args.compute_time_case,
 	)
 	for run in runs:
-		run_task_suite(
-			run.task_name,
-			mode=args.mode,
-			t_mode=args.t_mode,
-			clos_baseline=args.clos_baseline,
-			profile=profile,
-			data_volume_scheme=args.data_volume_scheme,
-			compute_time_case=run.compute_time_case,
-			write_compute_time=run.write_compute_time,
-			communication_model=args.communication_model,
-			port_scheduling=args.port_scheduling,
-			port_include_local=args.port_local_traffic == "include",
-			port_local_delay_s=args.local_forward_delay_ns * 1e-9,
-		)
+		delay_ns = args.stage_forward_delay_ns
+		if delay_ns is None:
+			is_clos = args.mode == "oxc" and _parse_clos_case_name(run.task_name) is not None
+			delay_ns = default_evaluation_forward_delay_ns(is_clos)
+		with using_stage_forward_delay_s(delay_ns * 1e-9):
+			run_task_suite(
+				run.task_name,
+				mode=args.mode,
+				t_mode=args.t_mode,
+				clos_baseline=args.clos_baseline,
+				profile=profile,
+				data_volume_scheme=args.data_volume_scheme,
+				compute_time_case=run.compute_time_case,
+				write_compute_time=run.write_compute_time,
+				communication_model=args.communication_model,
+				port_scheduling=args.port_scheduling,
+				port_include_local=args.port_local_traffic == "include",
+				port_local_delay_s=args.local_forward_delay_ns * 1e-9,
+			)
 
 
 if __name__ == "__main__":

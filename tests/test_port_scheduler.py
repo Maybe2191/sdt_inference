@@ -2,6 +2,7 @@ import copy
 import json
 import math
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import algorithm
 from port_scheduler import Flow, Workload, allocate_rates, build_workloads, simulate
 from reproduce_set2_ports import REFERENCE, compare, install_fixed_links, read_fixed_links
-from task import InferenceTask, set_stage_forward_delay_s, stage_forward_delay_s
+from task import InferenceTask, stage_forward_delay_s
 from topology_builder import build_plane_mesh_topology
 
 
@@ -166,19 +167,24 @@ class TimelineTests(unittest.TestCase):
 class IntegrationTests(unittest.TestCase):
     def test_recorded_scheme1_numbers(self):
         report = compare()
-        clos, oxc = report["results"]
-        self.assertAlmostEqual(clos["effective_tps"], 4365143.195225167, places=6)
-        self.assertAlmostEqual(oxc["effective_tps"], 4348940.002381666, places=6)
-        self.assertEqual(clos["fixed_compute_sha256"], oxc["fixed_compute_sha256"])
+        clos, oxc, uniform = report["results"]
+        self.assertAlmostEqual(clos["effective_tps"], 4351084.312931705, places=6)
+        self.assertAlmostEqual(oxc["effective_tps"], 4333380.123310113, places=6)
+        self.assertAlmostEqual(uniform["effective_tps"], 4039038.7798973895, places=6)
+        self.assertEqual({r["compute_calibration_delay_ns"] for r in report["results"]}, {240.0})
+        self.assertEqual(len({r["fixed_compute_sha256"] for r in report["results"]}), 1)
+        self.assertEqual([r["cross_forward_delay_ns"] for r in report["results"]], [640, 240, 240])
         self.assertEqual(oxc["fixed_links"], {"0-1": 430, "0-2": 82, "2-3": 82, "3-4": 430})
-        self.assertAlmostEqual(clos["task_details"][1]["ttft_s"], 0.007451642535189989)
+        self.assertEqual(uniform["fixed_links"], dict.fromkeys(oxc["fixed_links"], 128))
+        self.assertAlmostEqual(clos["task_details"][1]["ttft_s"], 0.007453773973911125)
         self.assertEqual(clos["uplink_ports_per_frame"], 256)
         self.assertEqual(oxc["uplink_ports_per_frame"], 512)
 
     def test_local_traffic_changes_only_corresponding_baseline(self):
-        clos, oxc = compare(include_local=True)["results"]
-        self.assertAlmostEqual(clos["effective_tps"], 4364859.728183677, places=6)
-        self.assertAlmostEqual(oxc["effective_tps"], 4348940.002381666, places=6)
+        clos, oxc, uniform = compare(include_local=True)["results"]
+        self.assertAlmostEqual(clos["effective_tps"], 4350894.156084636, places=6)
+        self.assertAlmostEqual(oxc["effective_tps"], 4333380.123310113, places=6)
+        self.assertAlmostEqual(uniform["effective_tps"], 4039038.7798973895, places=6)
 
     def test_fixed_links_are_physically_installed(self):
         topo = build_plane_mesh_topology(5, cards_per_frame=64, convergence_ratio="1:1")
@@ -213,6 +219,9 @@ class IntegrationTests(unittest.TestCase):
         bad["tasks"]["qwen3_235B_A22B_2"]["tbt_compute_time_s"] = -1
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "compute.json"
+            path.write_text(json.dumps({**payload, "stage_forward_delay_ns": 120.0}))
+            with self.assertRaisesRegex(ValueError, "calibration delay mismatch"):
+                algorithm.load_compute_times(topo, source_case="set2_qwen_96NPU", input_path=path, t_mode="actual")
             path.write_text(json.dumps(bad))
             with self.assertRaises(ValueError):
                 algorithm.load_compute_times(topo, source_case="set2_qwen_96NPU", input_path=path, t_mode="actual")
@@ -226,27 +235,37 @@ class IntegrationTests(unittest.TestCase):
 
     def test_algorithm_run_uses_new_model_and_does_not_recalibrate(self):
         config = algorithm.load_task_config(algorithm.resolve_task_config_path("set2_qwen_96NPU"))
-        reference = (REFERENCE / "compute_time_reference.json").read_bytes()
+        reference = json.loads((REFERENCE / "compute_time_reference.json").read_text())
         old_delay = stage_forward_delay_s()
-        try:
-            set_stage_forward_delay_s(520e-9)
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                case = root / "set2_qwen_96NPU"
-                case.mkdir()
-                (case / "task_config.json").write_text(json.dumps(config))
-                (case / "compute_time_actual.json").write_bytes(reference)
-                with patch.object(algorithm, "TEST_CASES_DIR", root):
-                    output = algorithm.run_task_suite(
-                        "set2_qwen_96NPU", mode="oxc", t_mode="actual", data_volume_scheme="scheme1",
-                        compute_time_case="set2_qwen_96NPU", communication_model="port-shared")
-                content = output.read_text()
-                self.assertIn("有效 TPS: 4.36514e+06", content)
-                self.assertIn("port_stage_end_s", content)
-                self.assertNotIn("final bandwidth allocation", content)
-                self.assertEqual((case / "compute_time_actual.json").read_bytes(), reference)
-        finally:
-            set_stage_forward_delay_s(old_delay)
+        cli = ["algorithm.py", "--task-name", "set2_qwen_96NPU", "--mode", "oxc",
+               "--t-mode", "actual", "--data-volume-scheme", "scheme1"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = root / "set2_qwen_96NPU"
+            case.mkdir()
+            (case / "task_config.json").write_text(json.dumps(config))
+            snapshot = case / "compute_time_actual.json"
+            with patch.object(algorithm, "TEST_CASES_DIR", root):
+                with patch.object(sys, "argv", cli):
+                    algorithm.main()
+                generated = snapshot.read_bytes()
+                payload = json.loads(generated)
+                self.assertEqual(payload["stage_forward_delay_ns"], 240)
+                for name, entry in payload["tasks"].items():
+                    for key in ("ttft_compute_time_s", "tbt_compute_time_s"):
+                        self.assertAlmostEqual(entry[key], reference["tasks"][name][key], places=12)
+                with patch.object(sys, "argv", cli + ["--compute-time-case", "set2_qwen_96NPU",
+                                                     "--communication-model", "port-shared"]):
+                    algorithm.main()
+                output = algorithm.resolve_algorithm_output_path("set2_qwen_96NPU", "oxc", "actual")
+            content = output.read_text()
+            self.assertIn("阶段转发补偿: 640 ns", content)
+            self.assertIn("计算时间标定转发补偿: 240 ns", content)
+            self.assertIn("有效 TPS: 4.35108e+06", content)
+            self.assertIn("port_stage_end_s", content)
+            self.assertNotIn("final bandwidth allocation", content)
+            self.assertEqual(snapshot.read_bytes(), generated)
+        self.assertEqual(stage_forward_delay_s(), old_delay)
 
     def test_legacy_is_still_default(self):
         topo = algorithm.Topology()

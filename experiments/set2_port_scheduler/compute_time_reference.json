@@ -6,23 +6,23 @@
   "source_case": "set2_qwen_96NPU",
   "source_baseline": "clos",
   "t_mode": "actual",
-  "stage_forward_delay_ns": 120.00000000000001,
+  "stage_forward_delay_ns": 240.0,
   "tasks": {
     "qwen3_235B_A22B_1": {
-      "communication_time_s": 0.05079482921140074,
-      "ttft_comm_s": 0.00010406737465194149,
-      "tbt_comm_s": 5.074150334008888e-05,
-      "ttft_compute_time_s": 0.000820154425098871,
-      "tbt_compute_time_s": 0.00039989351744222797,
-      "total_compute_time_s": 0.40031377834988463
+      "communication_time_s": 0.062063669211400746,
+      "ttft_comm_s": 0.00010418737465194148,
+      "tbt_comm_s": 6.20215033400889e-05,
+      "ttft_compute_time_s": 0.0008211001444594393,
+      "tbt_compute_time_s": 0.0004887911373356561,
+      "total_compute_time_s": 0.48912344634277993
     },
     "qwen3_235B_A22B_2": {
-      "communication_time_s": 0.0008694008406789996,
-      "ttft_comm_s": 0.0008694008406789996,
+      "communication_time_s": 0.0008696408406789996,
+      "ttft_comm_s": 0.0008696408406789996,
       "tbt_comm_s": 0.0,
-      "ttft_compute_time_s": 0.006851743392704656,
+      "ttft_compute_time_s": 0.006853634831425792,
       "tbt_compute_time_s": 0.0,
-      "total_compute_time_s": 0.006851743392704656
+      "total_compute_time_s": 0.006853634831425792
     }
   }
 }

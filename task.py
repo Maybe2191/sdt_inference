@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Collection, Iterable, Mapping, Sequence
@@ -26,6 +27,15 @@ def set_stage_forward_delay_s(delay_s: float) -> None:
 
 def stage_forward_delay_s() -> float:
 	return STAGE_FORWARD_DELAY_S
+
+@contextmanager
+def using_stage_forward_delay_s(delay_s: float):
+	previous = stage_forward_delay_s()
+	set_stage_forward_delay_s(delay_s)
+	try:
+		yield
+	finally:
+		set_stage_forward_delay_s(previous)
 
 class InstanceTimeMode(Enum):
 	"""实例时间 t 的计算模式."""

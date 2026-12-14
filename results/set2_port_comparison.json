@@ -4,9 +4,10 @@
   "scheduling": "ttft-priority",
   "local_traffic": "ignore",
   "assumptions": [
-    "Clos 4x96 cards, 3:1; OXC 5x64 cards, 1:1; original placements retained.",
-    "Fixed OXC 82/430 circuits; no OXC reoptimization or switching.",
-    "Same frozen compute times; alpha=0.1126 calibration is not a hardware measurement.",
+    "Clos 4x96 cards, 3:1; OXC and Uniform 5x64 cards, 1:1; original placements retained.",
+    "Fixed OXC 82/430 circuits; Uniform uses the existing per-pair cap.",
+    "All topologies use the same 240 ns compute calibration and alpha=0.1126.",
+    "Cross-frame forwarding: Clos 240+400 ns; OXC and Uniform 240 ns.",
     "Communication-window model; compute time is added after communication simulation.",
     "Nonblocking Clos core; per-card 8x300 Gb/s TX/RX; fluid scheduling.",
     "Original EP fields retained: only Clos 32K task has explicit EP volume.",
@@ -22,9 +23,10 @@
         "convergence_ratio": "3:1"
       },
       "case_sha256": "f9a548552ad85d57080663d00c3b57a18f1022b27c970e364896308feaf0f568",
-      "cross_forward_delay_ns": 520,
+      "compute_calibration_delay_ns": 240.0,
+      "cross_forward_delay_ns": 640.0,
       "local_forward_delay_ns": 119.99999999999999,
-      "fixed_compute_sha256": "b40a883d6babb52ef96dd60b427fe613af2f9e62bb188d3351152e8ef0a6352d",
+      "fixed_compute_sha256": "4db882b6e72cf49b63c9820925ce422407580633aee37c5cc16d56a966e796c3",
       "uplink_ports_per_frame": 256,
       "link_gbps": 300.0,
       "fixed_links": {},
@@ -34,39 +36,39 @@
       },
       "stage_end_s": {
         "qwen3_235B_A22B_1": [
-          0.00010456888576000002,
-          0.00010456888576000002,
-          0.00010456888576000002,
-          0.05174038440635733
+          0.00010468888576000001,
+          0.00010468888576000001,
+          0.00010468888576000001,
+          0.06300922440635734
         ],
         "qwen3_235B_A22B_2": [
-          2.1329777152000002e-05,
-          0.0005998991424853334,
-          0.0005998991424853334,
-          0.0005998991424853334
+          2.1449777152000004e-05,
+          0.0006001391424853333,
+          0.0006001391424853333,
+          0.0006001391424853333
         ]
       },
-      "effective_tps": 4365143.195225166,
+      "effective_tps": 4351084.312931705,
       "satisfying_tokens": 64000,
-      "max_instance_time_s": 0.45205416275624194,
+      "max_instance_time_s": 0.5521326707491373,
       "task_details": [
         {
           "task_name": "qwen3_235B_A22B_1",
-          "ttft_s": 0.000924723310858871,
-          "tbt_s": 0.0009458959716288946,
-          "instance_time_s": 0.45205416275624194,
+          "ttft_s": 0.0009257890302194393,
+          "tbt_s": 0.0010460735915223227,
+          "instance_time_s": 0.5521326707491373,
           "satisfies_limits": true,
           "tokens": 32000,
-          "effective_tps": 70787.97771685412
+          "effective_tps": 57957.08476475805
         },
         {
           "task_name": "qwen3_235B_A22B_2",
-          "ttft_s": 0.007451642535189989,
+          "ttft_s": 0.007453773973911125,
           "tbt_s": 0.0,
-          "instance_time_s": 0.007451642535189989,
+          "instance_time_s": 0.007453773973911125,
           "satisfies_limits": true,
           "tokens": 32000,
-          "effective_tps": 4294355.217508312
+          "effective_tps": 4293127.228166947
         }
       ]
     },
@@ -79,9 +81,10 @@
         "convergence_ratio": "1:1"
       },
       "case_sha256": "98b794f7b0c67d2c03a18d2ce4eba7fa46026d2704c4739004838034ced36dc0",
-      "cross_forward_delay_ns": 120,
+      "compute_calibration_delay_ns": 240.0,
+      "cross_forward_delay_ns": 240.0,
       "local_forward_delay_ns": 119.99999999999999,
-      "fixed_compute_sha256": "b40a883d6babb52ef96dd60b427fe613af2f9e62bb188d3351152e8ef0a6352d",
+      "fixed_compute_sha256": "4db882b6e72cf49b63c9820925ce422407580633aee37c5cc16d56a966e796c3",
       "uplink_ports_per_frame": 512,
       "link_gbps": 300.0,
       "fixed_links": {
@@ -96,42 +99,105 @@
       },
       "stage_end_s": {
         "qwen3_235B_A22B_1": [
-          0.0002599884366298537,
-          0.002572305897963187,
-          0.002572305897963187,
-          0.002572305897963187
+          0.0002601084366298537,
+          0.0025725458979631867,
+          0.0025725458979631867,
+          0.0025725458979631867
         ],
         "qwen3_235B_A22B_2": [
-          6.508710915746343e-05,
-          0.0006432564744907968,
-          0.0006432564744907968,
-          0.0006432564744907968
+          6.520710915746342e-05,
+          0.0006434964744907967,
+          0.0006434964744907967,
+          0.0006434964744907967
         ]
       },
-      "effective_tps": 4348940.002381666,
+      "effective_tps": 4333380.123310113,
       "satisfying_tokens": 64000,
-      "max_instance_time_s": 0.40288608424784783,
+      "max_instance_time_s": 0.4916959922407431,
       "task_details": [
         {
           "task_name": "qwen3_235B_A22B_1",
-          "ttft_s": 0.003392460323062058,
-          "tbt_s": 0.00039989351744222797,
-          "instance_time_s": 0.40288608424784783,
+          "ttft_s": 0.003393646042422626,
+          "tbt_s": 0.0004887911373356561,
+          "instance_time_s": 0.4916959922407431,
           "satisfies_limits": true,
           "tokens": 32000,
-          "effective_tps": 79426.91805734896
+          "effective_tps": 65080.86399925796
         },
         {
           "task_name": "qwen3_235B_A22B_2",
-          "ttft_s": 0.007494999867195452,
+          "ttft_s": 0.007497131305916589,
           "tbt_s": 0.0,
-          "instance_time_s": 0.007494999867195452,
+          "instance_time_s": 0.007497131305916589,
           "satisfies_limits": true,
           "tokens": 32000,
-          "effective_tps": 4269513.084324317
+          "effective_tps": 4268299.2593108555
+        }
+      ]
+    },
+    {
+      "topology": "uniform",
+      "case": "set2_qwen",
+      "topology_config": {
+        "num_frames": 5,
+        "cards_per_frame": 64,
+        "convergence_ratio": "1:1"
+      },
+      "case_sha256": "98b794f7b0c67d2c03a18d2ce4eba7fa46026d2704c4739004838034ced36dc0",
+      "compute_calibration_delay_ns": 240.0,
+      "cross_forward_delay_ns": 240.0,
+      "local_forward_delay_ns": 119.99999999999999,
+      "fixed_compute_sha256": "4db882b6e72cf49b63c9820925ce422407580633aee37c5cc16d56a966e796c3",
+      "uplink_ports_per_frame": 512,
+      "link_gbps": 300.0,
+      "fixed_links": {
+        "0-1": 128,
+        "0-2": 128,
+        "2-3": 128,
+        "3-4": 128
+      },
+      "ep_volume_gb_per_layer": {
+        "qwen3_235B_A22B_1": 0.0,
+        "qwen3_235B_A22B_2": 0.0
+      },
+      "stage_end_s": {
+        "qwen3_235B_A22B_1": [
+          0.00016671821721600004,
+          0.004791353139882667,
+          0.004791353139882667,
+          0.004791353139882667
+        ],
+        "qwen3_235B_A22B_2": [
+          4.1859554304000005e-05,
+          0.0011981982849706668,
+          0.0011981982849706668,
+          0.0011981982849706668
+        ]
+      },
+      "effective_tps": 4039038.7798973895,
+      "satisfying_tokens": 64000,
+      "max_instance_time_s": 0.4939147994826626,
+      "task_details": [
+        {
+          "task_name": "qwen3_235B_A22B_1",
+          "ttft_s": 0.005612453284342106,
+          "tbt_s": 0.0004887911373356561,
+          "instance_time_s": 0.4939147994826626,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 64788.50205241373
+        },
+        {
+          "task_name": "qwen3_235B_A22B_2",
+          "ttft_s": 0.008051833116396458,
+          "tbt_s": 0.0,
+          "instance_time_s": 0.008051833116396458,
+          "satisfies_limits": true,
+          "tokens": 32000,
+          "effective_tps": 3974250.2778449757
         }
       ]
     }
   ],
-  "clos_gain_percent": 0.3725779807177698
+  "clos_gain_percent": 0.40855381060058704
 }
