@@ -10,7 +10,7 @@ from unittest.mock import patch
 import algorithm
 from port_scheduler import Flow, Workload, allocate_rates, build_workloads, simulate
 from reproduce_set2_ports import REFERENCE, compare, install_fixed_links, read_fixed_links
-from task import InferenceTask, stage_forward_delay_s
+from task import InferenceTask, stage_forward_delay_s, using_stage_forward_delay_s
 from topology_builder import build_plane_mesh_topology
 
 
@@ -274,6 +274,38 @@ class IntegrationTests(unittest.TestCase):
         topo.is_clos_source_run = True
         with patch.object(topo, "_compute_effective_tps_shared_clos", return_value="clos-legacy"):
             self.assertEqual(topo.compute_effective_tps(), "clos-legacy")
+
+    def test_oxc_selects_uniform_wiring_when_it_delivers_more_tps(self):
+        case = "set3_qwen"
+        clos = case + "_96NPU"
+        config_paths = {name: algorithm.resolve_task_config_path(name) for name in (case, clos)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, config_path in config_paths.items():
+                (root / name).mkdir()
+                (root / name / "task_config.json").write_bytes(config_path.read_bytes())
+            with patch.object(algorithm, "TEST_CASES_DIR", root):
+                algorithm.run_task_suite(clos, mode="oxc", t_mode="actual", data_volume_scheme="scheme3")
+                snapshot = algorithm.resolve_compute_time_output_path(clos, "actual")
+                calibrated = snapshot.read_bytes()
+                with using_stage_forward_delay_s(240e-9):
+                    logs = {
+                        mode: algorithm.run_task_suite(
+                            case, mode=mode, t_mode="actual", data_volume_scheme="scheme3",
+                            compute_time_case=clos, communication_model="port-shared"
+                        ).read_text(encoding="utf-8")
+                        for mode in ("oxc", "uniform")
+                    }
+                self.assertEqual(snapshot.read_bytes(), calibrated)
+        self.assertIn("OXC 贪心候选 TPS: 208812.735401", logs["oxc"])
+        self.assertIn("OXC 方案选择: uniform", logs["oxc"])
+        self.assertIn("有效 TPS: 271680", logs["uniform"])
+
+        def final_result(log):
+            return log.split("OXC 内部物理连接总数:", 1)[1].split("算法输出文件:", 1)[0]
+
+        # Compare the physical connection matrix and every task result, not just the scalar TPS.
+        self.assertEqual(final_result(logs["oxc"]), final_result(logs["uniform"]))
 
 
 if __name__ == "__main__":

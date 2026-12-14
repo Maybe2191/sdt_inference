@@ -16,6 +16,7 @@ import math
 import re
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -3900,6 +3901,24 @@ def run_uniform_inter_frame_connection(
 	)
 
 
+def select_oxc_inter_frame_connection(topo: Topology) -> tuple[Topology, EffectiveTpsResult]:
+	"""从同一个未建链拓扑构建两个候选，返回实际 TPS 较高的布线和指标。"""
+	# 复制已加载的计算时间与评估设置，隔离两次建链的物理连接和任务状态。
+	uniform_topo = deepcopy(topo, {id(topo.run_output): None})
+	run_oxc_inter_frame_connection(topo)
+	greedy_result = topo.compute_effective_tps()
+	run_uniform_inter_frame_connection(uniform_topo)
+	uniform_result = uniform_topo.compute_effective_tps()
+	use_uniform = uniform_result.effective_tps > greedy_result.effective_tps
+	selected = uniform_topo if use_uniform else topo
+	result = uniform_result if use_uniform else greedy_result
+	selected.run_output = topo.run_output
+	selected._write_run_output(f"OXC 贪心候选 TPS: {greedy_result.effective_tps:.12g}")
+	selected._write_run_output(f"均匀保底候选 TPS: {uniform_result.effective_tps:.12g}")
+	selected._write_run_output(f"OXC 方案选择: {'uniform' if use_uniform else 'greedy'}")
+	return selected, result
+
+
 _FRAME_HEADER_RE = re.compile(r"^\[框\s+(\d+)\]\s+switch_id=(\d+)\s+port_count=(\d+)")
 _SWITCH_PORT_RE = re.compile(r"^\s*port\s+(\d+)\s+->\s+node_id=(\d+)\s+node_port=(\d+)")
 _OXC_HEADER_RE = re.compile(
@@ -4501,6 +4520,7 @@ def run_task_suite(
 				f"(task={task_name}, frames={num_frames}, "
 				f"cards_per_frame={cards_per_frame}, t_mode={t_mode}) ==="
 			)
+			tps_result = None
 			if communication_model == "port-shared" and is_clos_source_run:
 				run_output.write_line("Clos: 每框独立收发预算,核心按无阻塞;不使用 OXC 配额分摊")
 			elif calibrating:
@@ -4509,6 +4529,8 @@ def run_task_suite(
 				)
 				with using_stage_forward_delay_s(CLOS_CALIBRATION_SEARCH_DELAY_NS * 1e-9):
 					run_oxc_inter_frame_connection(topo)
+			elif mode == "oxc" and not is_clos_source_run:
+				topo, tps_result = select_oxc_inter_frame_connection(topo)
 			elif mode == "oxc":
 				run_oxc_inter_frame_connection(topo)
 			else:
@@ -4544,7 +4566,8 @@ def run_task_suite(
 			).splitlines():
 				run_output.write_line(line)
 
-			tps_result = topo.compute_effective_tps()
+			if tps_result is None:
+				tps_result = topo.compute_effective_tps()
 			run_output.write_line(
 				f"有效 TPS: {tps_result.effective_tps:.6g} "
 				f"(satisfying_tokens={tps_result.satisfying_tokens}, "
