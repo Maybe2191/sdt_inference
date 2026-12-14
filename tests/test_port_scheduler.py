@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 import algorithm
+from oxc_refinement import refine_circuits
 from port_scheduler import Flow, Workload, allocate_rates, build_workloads, simulate
+from switch import ConnInfo, OXC
 from reproduce_set2_ports import REFERENCE, compare, install_fixed_links, read_fixed_links
 from task import InferenceTask, stage_forward_delay_s, using_stage_forward_delay_s
 from topology_builder import build_plane_mesh_topology
@@ -275,7 +277,7 @@ class IntegrationTests(unittest.TestCase):
         with patch.object(topo, "_compute_effective_tps_shared_clos", return_value="clos-legacy"):
             self.assertEqual(topo.compute_effective_tps(), "clos-legacy")
 
-    def test_oxc_selects_uniform_wiring_when_it_delivers_more_tps(self):
+    def test_oxc_refines_wiring_after_using_uniform_as_starting_point(self):
         case = "set3_qwen"
         clos = case + "_96NPU"
         config_paths = {name: algorithm.resolve_task_config_path(name) for name in (case, clos)}
@@ -298,14 +300,29 @@ class IntegrationTests(unittest.TestCase):
                     }
                 self.assertEqual(snapshot.read_bytes(), calibrated)
         self.assertIn("OXC 贪心候选 TPS: 208812.735401", logs["oxc"])
-        self.assertIn("OXC 方案选择: uniform", logs["oxc"])
+        self.assertIn("OXC 初始方案: uniform", logs["oxc"])
+        self.assertIn("OXC 方案选择: refined", logs["oxc"])
         self.assertIn("有效 TPS: 271680", logs["uniform"])
 
-        def final_result(log):
-            return log.split("OXC 内部物理连接总数:", 1)[1].split("算法输出文件:", 1)[0]
+        def tps(log):
+            return float(next(line.split()[2] for line in log.splitlines() if line.startswith("有效 TPS:")))
 
-        # Compare the physical connection matrix and every task result, not just the scalar TPS.
-        self.assertEqual(final_result(logs["oxc"]), final_result(logs["uniform"]))
+        self.assertGreater(tps(logs["oxc"]), 1.01 * tps(logs["uniform"]))
+
+    def test_oxc_refinement_retargets_a_physical_link_only_when_it_improves_tps(self):
+        oxc = OXC(0, 6, {port: ConnInfo(port // 2, port % 2) for port in range(6)},
+                  {frame: frame for frame in range(3)})
+        oxc.add_link(0, 1)
+        oxc.add_link(0, 1)
+        original = tuple(oxc.iter_internal_links())
+        counts, demand = {(0, 1): 2}, {(0, 1), (1, 2)}
+
+        self.assertEqual(refine_circuits((oxc,), counts, demand, 2, lambda _: 0.0, 1.0), 0)
+        self.assertEqual(tuple(oxc.iter_internal_links()), original)
+        self.assertEqual(refine_circuits((oxc,), counts, demand, 2,
+                                         lambda plan: 1.0 + plan.get((1, 2), 0), 1.0), 1)
+        self.assertEqual(oxc.free_port_counts_snapshot(), {0: 1, 1: 0, 2: 1})
+        self.assertTrue(all(n <= 1 for n in oxc.internal_link_matrix.sum(axis=1)))
 
 
 if __name__ == "__main__":

@@ -3682,9 +3682,9 @@ class Topology:
 			return self._compute_effective_tps_shared_clos()
 		return self._compute_effective_tps_allocated()
 
-	def _compute_effective_tps_port_shared(self) -> EffectiveTpsResult:
-		"""按有向端口重放固定布放/布线,计算时间必须在运行前冻结."""
-		from port_scheduler import build_workloads, simulate
+	def _port_shared_inputs(self):
+		"""构建可在相同负载下复用的端口仿真输入。"""
+		from port_scheduler import build_workloads
 
 		if not self.has_fixed_compute_times:
 			raise ValueError("port-shared requires fixed compute times; use --compute-time-case")
@@ -3693,15 +3693,23 @@ class Topology:
 		rates = {switch.bandwidth for frame in self.iter_frames() for switch in frame.switches}
 		if len(rates) != 1:
 			raise ValueError("port-shared requires a homogeneous physical link rate")
+		link_gbps = next(iter(rates))
 		tasks = tuple(self.iter_tasks())
 		workloads, capacities = build_workloads(
 			tasks, kind="clos" if self.is_clos_source_run else "oxc",
 			frame_ids=tuple(self.frames), uplink_ports=self.switch_oxc_ports,
-			link_gbps=next(iter(rates)),
+			link_gbps=link_gbps,
 			circuits=None if self.is_clos_source_run else self._count_inter_frame_links_by_pair(),
 			cross_delay_s=stage_forward_delay_s(), local_delay_s=self.port_local_delay_s,
 			include_local=self.port_include_local,
 		)
+		return tasks, workloads, capacities, link_gbps
+
+	def _compute_effective_tps_port_shared(self) -> EffectiveTpsResult:
+		"""按有向端口重放固定布放/布线,计算时间必须在运行前冻结."""
+		from port_scheduler import simulate
+
+		tasks, workloads, capacities, _ = self._port_shared_inputs()
 		timings = simulate(workloads, capacities, self.port_scheduling)
 		self.port_stage_end_s = {task.name: timing.stage_end_s for task, timing in zip(tasks, timings)}
 		return self._effective_tps_from_comm_times(
@@ -3901,8 +3909,44 @@ def run_uniform_inter_frame_connection(
 	)
 
 
+def _refine_port_shared_oxc(topo: Topology, initial: EffectiveTpsResult) -> tuple[EffectiveTpsResult, int]:
+	from oxc_refinement import refine_circuits
+	from port_scheduler import simulate
+
+	tasks, workloads, capacities, link_gbps = topo._port_shared_inputs()
+	demand = {
+		_normalize_frame_pair(resource[1], resource[2])
+		for workload in workloads for phase in workload.phases for flow in phase
+		for resource, _ in flow.resources if resource[0] == "circuit"
+	}
+
+	def evaluate(counts: Mapping[tuple[int, int], int]) -> float:
+		test_capacities = capacities.copy()
+		for (a, b), count in counts.items():
+			test_capacities[("circuit", a, b)] = count * link_gbps
+			test_capacities[("circuit", b, a)] = count * link_gbps
+		timings = simulate(workloads, test_capacities, topo.port_scheduling)
+		return topo._effective_tps_from_comm_times(
+			tasks, [(t.ttft_s, t.tbt_s, t.total_s) for t in timings]
+		).effective_tps
+
+	before = topo._snapshot_oxc_state()
+	stage_end = topo.port_stage_end_s
+	changes = refine_circuits(
+		tuple(topo.iter_oxcs()), topo._count_inter_frame_links_by_pair(), demand,
+		topo.switch_oxc_ports, evaluate, initial.effective_tps,
+	)
+	if changes:
+		final = topo.compute_effective_tps()
+		if final.effective_tps > initial.effective_tps:
+			return final, changes
+		topo._restore_oxc_state(before)
+		topo.port_stage_end_s = stage_end
+	return initial, 0
+
+
 def select_oxc_inter_frame_connection(topo: Topology) -> tuple[Topology, EffectiveTpsResult]:
-	"""从同一个未建链拓扑构建两个候选，返回实际 TPS 较高的布线和指标。"""
+	"""用均匀布线保底，并按最终评分优化端口仿真的物理光路。"""
 	# 复制已加载的计算时间与评估设置，隔离两次建链的物理连接和任务状态。
 	uniform_topo = deepcopy(topo, {id(topo.run_output): None})
 	run_oxc_inter_frame_connection(topo)
@@ -3915,7 +3959,13 @@ def select_oxc_inter_frame_connection(topo: Topology) -> tuple[Topology, Effecti
 	selected.run_output = topo.run_output
 	selected._write_run_output(f"OXC 贪心候选 TPS: {greedy_result.effective_tps:.12g}")
 	selected._write_run_output(f"均匀保底候选 TPS: {uniform_result.effective_tps:.12g}")
-	selected._write_run_output(f"OXC 方案选择: {'uniform' if use_uniform else 'greedy'}")
+	seed = "uniform" if use_uniform else "greedy"
+	changes = 0
+	if selected.communication_model == "port-shared":
+		selected._write_run_output(f"OXC 初始方案: {seed}")
+		result, changes = _refine_port_shared_oxc(selected, result)
+		selected._write_run_output(f"OXC 优化后 TPS: {result.effective_tps:.12g} (光路调整次数={changes})")
+	selected._write_run_output(f"OXC 方案选择: {'refined' if changes else seed}")
 	return selected, result
 
 
