@@ -72,7 +72,8 @@ def evaluate(kind: str, *, include_local: bool = False, scheduling: str = "ttft-
     topo.port_include_local = include_local
     if kind == "oxc":
         install_fixed_links(topo, read_fixed_links(REFERENCE / "fixed_oxc_links.json"))
-    delay_ns = algorithm.default_evaluation_forward_delay_ns(is_clos)
+    # This fixture reproduces the recorded comparison with the original Clos delay.
+    delay_ns = 640.0 if is_clos else 240.0
     with using_stage_forward_delay_s(delay_ns * 1e-9):
         if kind == "uniform":
             algorithm.run_uniform_inter_frame_connection(topo)

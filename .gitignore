@@ -12,6 +12,8 @@
 
 # Generated TPS comparison workbook
 /tps_comparison.xlsx
+/results/SDT_Clos640_OXC240_Uniform240_TPS.csv
+/SDT_240ns_clos_aligned_TPS.csv
 
 # IDE project settings
 .idea/

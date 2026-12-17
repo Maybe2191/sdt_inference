@@ -50,10 +50,9 @@ ALGORITHM_OUTPUT_BASENAME = "algorithm_output"
 COMPUTE_TIME_OUTPUT_BASENAME = "compute_time"
 ALPHA_TTFT = 0.1126
 ALPHA_TBT = 0.1126
-# 保留原 Clos 标定用的带宽分配搜索口径，独立设置反推计算时间的补偿。
-CLOS_CALIBRATION_SEARCH_DELAY_NS = 120.0
+# Clos 带宽搜索和逐任务计算时间反标共用同一项跨框补偿。
 COMPUTE_CALIBRATION_DELAY_NS = 240.0
-CLOS_EXTRA_FORWARD_DELAY_NS = 400.0
+CLOS_EXTRA_FORWARD_DELAY_NS = 0.0
 UR_RHO = 10
 UR_MU = 2.0
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -3686,8 +3685,6 @@ class Topology:
 		"""构建可在相同负载下复用的端口仿真输入。"""
 		from port_scheduler import build_workloads
 
-		if not self.has_fixed_compute_times:
-			raise ValueError("port-shared requires fixed compute times; use --compute-time-case")
 		if self.instance_time_mode != InstanceTimeMode.ACTUAL:
 			raise ValueError("port-shared supports --t-mode actual only")
 		rates = {switch.bandwidth for frame in self.iter_frames() for switch in frame.switches}
@@ -3705,12 +3702,18 @@ class Topology:
 		)
 		return tasks, workloads, capacities, link_gbps
 
-	def _compute_effective_tps_port_shared(self) -> EffectiveTpsResult:
-		"""按有向端口重放固定布放/布线,计算时间必须在运行前冻结."""
+	def _port_shared_communication(self):
+		"""运行通信仿真，供计算时延标定和有效 TPS 评估共同使用。"""
 		from port_scheduler import simulate
 
-		tasks, workloads, capacities, _ = self._port_shared_inputs()
-		timings = simulate(workloads, capacities, self.port_scheduling)
+		tasks, workloads, capacities, link_gbps = self._port_shared_inputs()
+		return tasks, simulate(workloads, capacities, self.port_scheduling), link_gbps
+
+	def _compute_effective_tps_port_shared(self) -> EffectiveTpsResult:
+		"""按有向端口重放固定布放/布线,计算时间必须在运行前冻结."""
+		if not self.has_fixed_compute_times:
+			raise ValueError("port-shared requires fixed compute times; use --compute-time-case")
+		tasks, timings, _ = self._port_shared_communication()
 		self.port_stage_end_s = {task.name: timing.stage_end_s for task, timing in zip(tasks, timings)}
 		return self._effective_tps_from_comm_times(
 			tasks, [(t.ttft_s, t.tbt_s, t.total_s) for t in timings]
@@ -4210,28 +4213,62 @@ def write_clos_compute_times(
 	source_case: str,
 	clos_baseline: str,
 	t_mode: str,
-) -> Path | None:
+	output_path: Path | None = None,
+) -> Path:
 	"""
-	用已分配的 Clos 带宽和 240 ns 反推 TTFT/TBT 计算时间并写入 JSON.
+	按 Clos 通信时延反推 TTFT/TBT 计算时间并写入 JSON。
 
+	port-shared 使用评估时的布放、端口调度与当前转发补偿。
+	原有的带宽分配模式仍按固定标定补偿计算。
 	TTFT 计算时间按单次 TTFT 反推;TBT 计算时间按全部 decode 通信时间
 	反推后均摊到 output_tokens-1 次 TBT.
-	不满足 SLO 的实例使用本用例总计算时间最小的达标实例之分阶段计算时间.
-	若没有任何实例达标则不生成计算时间文件,记录未达标详情并返回 None.
+	每个实例保留自身反标的计算时间，标定时的 SLO 判断单独记录。
 	"""
 	if not 0.0 < ALPHA_TTFT <= 1.0 or not 0.0 < ALPHA_TBT <= 1.0:
 		raise ValueError(
 			"ALPHA_TTFT and ALPHA_TBT must be in (0, 1], got "
 			f"{ALPHA_TTFT}, {ALPHA_TBT}"
 		)
-	output_path = resolve_compute_time_output_path(source_case, t_mode)
+	if output_path is None:
+		output_path = resolve_compute_time_output_path(source_case, t_mode)
+	port_shared = topo.communication_model == "port-shared"
+	calibration_delay_ns = COMPUTE_CALIBRATION_DELAY_NS
+	calibration_topology = None
+	if port_shared:
+		if not topo.is_clos_source_run or topo.has_fixed_compute_times or t_mode != "actual":
+			raise ValueError("port-shared calibration requires a fresh Clos topology in actual mode")
+		calibration_delay_ns = round(stage_forward_delay_s() * 1e9, 12)
+		tasks, timings, link_gbps = topo._port_shared_communication()
+		comm_times = [(timing.ttft_s, timing.tbt_s, timing.total_s) for timing in timings]
+		port_gcd = math.gcd(topo.switch_ports_to_cards, topo.switch_oxc_ports)
+		downlink_part = topo.switch_ports_to_cards // port_gcd
+		uplink_part = topo.switch_oxc_ports // port_gcd
+		calibration_topology = {
+			"kind": "clos",
+			"communication_model": topo.communication_model,
+			"num_frames": len(topo.frames),
+			"cards_per_frame": tasks[0].cards_per_frame,
+			"convergence_ratio": f"{downlink_part}:{uplink_part}",
+			"downlink_ports_per_frame": topo.switch_ports_to_cards,
+			"uplink_ports_per_frame": topo.switch_oxc_ports,
+			"link_effective_gbps": link_gbps,
+			"port_scheduling": topo.port_scheduling,
+			"include_local_traffic": topo.port_include_local,
+			"local_forward_delay_ns": topo.port_local_delay_s * 1e9,
+		}
+	else:
+		tasks = tuple(topo.iter_tasks())
+		comm_times = []
+		with using_stage_forward_delay_s(calibration_delay_ns * 1e-9):
+			for task in tasks:
+				ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
+				comm_times.append((
+					ttft.total_s(), tbt.total_s(task.model_layers), task.instance_time_s(ttft, tbt),
+				))
 	derived: list[ClosComputeTimeDerivation] = []
-	for task in topo.iter_tasks():
-		with using_stage_forward_delay_s(COMPUTE_CALIBRATION_DELAY_NS * 1e-9):
-			ttft, tbt = task.compute_ttft_tbt(task.bandwidth_by_ordered_pool_pair)
-		ttft_comm_s = ttft.total_s()
-		tbt_comm_s = tbt.total_s(task.model_layers)
-		communication_time_s = task.instance_time_s(ttft, tbt)
+	for task, (ttft_comm_s, tbt_comm_s, communication_time_s) in zip(
+		tasks, comm_times, strict=True
+	):
 		if communication_time_s <= 0.0 or not math.isfinite(communication_time_s):
 			raise ValueError(
 				f"task {task.name!r} has invalid Clos communication time "
@@ -4267,13 +4304,15 @@ def write_clos_compute_times(
 				f"task {task.name!r} has invalid derived compute time "
 				f"{total_compute_time_s!r}"
 			)
-		ttft_end_to_end_s, tbt_end_to_end_s = (
-			topo._stage_end_to_end_times_s(
+		if port_shared:
+			ttft_end_to_end_s = ttft_comm_s + ttft_compute_time_s
+			tbt_end_to_end_s = tbt_comm_s + tbt_compute_time_s
+		else:
+			ttft_end_to_end_s, tbt_end_to_end_s = topo._stage_end_to_end_times_s(
 				task,
 				ttft_comm_s,
 				tbt_comm_s,
 			)
-		)
 		satisfies = task._satisfies_slo_seconds(
 			ttft_end_to_end_s,
 			tbt_end_to_end_s,
@@ -4293,32 +4332,17 @@ def write_clos_compute_times(
 			)
 		)
 
-	satisfying = [entry for entry in derived if entry.satisfies_slo]
-	unsatisfied = [entry for entry in derived if not entry.satisfies_slo]
-	if not satisfying:
-		if output_path.is_file():
-			output_path.unlink()
-		print(
-			f"警告: Clos 用例 {source_case!r} 没有任何实例满足 SLO，"
-			"有效 TPS 将记为 0；未生成 compute-time 文件，"
-			"后续 OXC/Uniform 运行必须跳过该逻辑用例。"
-		)
-		return None
-	fallback = min(satisfying, key=lambda entry: entry.total_compute_time_s)
-
-	task_payload: dict[str, dict[str, float]] = {}
+	task_payload: dict[str, dict[str, float | bool]] = {}
 	for entry in derived:
 		ttft_compute_time_s = entry.ttft_compute_time_s
 		tbt_compute_time_s = entry.tbt_compute_time_s
-		if not entry.satisfies_slo:
-			ttft_compute_time_s = fallback.ttft_compute_time_s
-			tbt_compute_time_s = fallback.tbt_compute_time_s
 		entry.task.ttft_compute_time_s = ttft_compute_time_s
 		entry.task.tbt_compute_time_s = tbt_compute_time_s
 		task_payload[entry.task.name] = {
 			"communication_time_s": entry.communication_time_s,
 			"ttft_comm_s": entry.ttft_comm_s,
 			"tbt_comm_s": entry.tbt_comm_s,
+			"calibration_satisfies_slo": entry.satisfies_slo,
 			"ttft_compute_time_s": ttft_compute_time_s,
 			"tbt_compute_time_s": tbt_compute_time_s,
 			"total_compute_time_s": (
@@ -4335,9 +4359,11 @@ def write_clos_compute_times(
 		"source_case": source_case,
 		"source_baseline": clos_baseline,
 		"t_mode": t_mode,
-		"stage_forward_delay_ns": COMPUTE_CALIBRATION_DELAY_NS,
+		"stage_forward_delay_ns": calibration_delay_ns,
 		"tasks": task_payload,
 	}
+	if calibration_topology is not None:
+		payload["calibration_topology"] = calibration_topology
 	output_path.write_text(
 		json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
 		encoding="utf-8",
@@ -4351,8 +4377,9 @@ def load_compute_times(
 	source_case: str,
 	input_path: Path,
 	t_mode: str,
+	expected_calibration_delay_ns: float = COMPUTE_CALIBRATION_DELAY_NS,
 ) -> float:
-	"""读取并绑定按 240 ns 标定的同名实例计算时间，返回标定补偿。"""
+	"""读取并绑定按预期补偿标定的同名实例计算时间，返回标定补偿。"""
 	if not input_path.is_file():
 		raise FileNotFoundError(
 			f"Clos compute-time file not found: {input_path}. Run "
@@ -4422,13 +4449,12 @@ def load_compute_times(
 		)
 	baseline_delay_ns = payload.get("stage_forward_delay_ns")
 	if not isinstance(baseline_delay_ns, (int, float)) or not math.isclose(
-		baseline_delay_ns, COMPUTE_CALIBRATION_DELAY_NS, rel_tol=0.0, abs_tol=1e-6
+		baseline_delay_ns, expected_calibration_delay_ns, rel_tol=0.0, abs_tol=1e-6
 	):
 		raise ValueError(
 			f"compute-time calibration delay mismatch in {input_path}: "
-			f"expected {COMPUTE_CALIBRATION_DELAY_NS:g} ns, got {baseline_delay_ns!r}. "
-			f"Regenerate with 'python algorithm.py --task-name {source_case} --mode oxc "
-			f"--t-mode {t_mode} --data-volume-scheme {next(iter(expected_schemes))}'."
+			f"expected {expected_calibration_delay_ns:g} ns, got {baseline_delay_ns!r}. "
+			f"Regenerate from Clos using the intended topology and delay."
 		)
 	staged_compute_times: list[tuple[InferenceTask, float, float]] = []
 	for task in topo.iter_tasks():
@@ -4575,9 +4601,9 @@ def run_task_suite(
 				run_output.write_line("Clos: 每框独立收发预算,核心按无阻塞;不使用 OXC 配额分摊")
 			elif calibrating:
 				run_output.write_line(
-					f"Clos 标定带宽搜索补偿: {CLOS_CALIBRATION_SEARCH_DELAY_NS:g} ns"
+					f"Clos 标定带宽搜索补偿: {COMPUTE_CALIBRATION_DELAY_NS:g} ns"
 				)
-				with using_stage_forward_delay_s(CLOS_CALIBRATION_SEARCH_DELAY_NS * 1e-9):
+				with using_stage_forward_delay_s(COMPUTE_CALIBRATION_DELAY_NS * 1e-9):
 					run_oxc_inter_frame_connection(topo)
 			elif mode == "oxc" and not is_clos_source_run:
 				topo, tps_result = select_oxc_inter_frame_connection(topo)
@@ -4737,8 +4763,9 @@ def main() -> None:
 		"--stage-forward-delay-ns",
 		type=float,
 		help=(
-			"跨框通信转发总补偿，默认 Clos 640 ns、OXC/Uniform 240 ns；"
-			"Clos 的计算时间独立按 240 ns 标定"
+			f"跨框通信转发总补偿，默认 Clos {default_evaluation_forward_delay_ns(True):g} ns、"
+			f"OXC/Uniform {default_evaluation_forward_delay_ns(False):g} ns；"
+			f"Clos 带宽搜索和计算时间反标均使用 {COMPUTE_CALIBRATION_DELAY_NS:g} ns"
 		),
 	)
 	args = parser.parse_args()
