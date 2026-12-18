@@ -21,3 +21,6 @@
 # Python bytecode caches
 __pycache__/
 *.py[cod]
+
+# Recomputed 240 ns reports and per-task snapshots
+/results/final_240ns/

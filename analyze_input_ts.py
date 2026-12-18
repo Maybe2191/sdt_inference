@@ -413,6 +413,65 @@ def stage_times_by_model(
 	return times
 
 
+def snapshot_path(root: Path, case: str, alpha: Decimal, scheme: str) -> Path:
+	alpha_dir = format(alpha.normalize(), "f").replace(".", "_")
+	return root / f"alpha_{alpha_dir}" / case / scheme / "compute_time_actual.json"
+
+
+def load_model_compute(
+	path: Path, config_path: Path, alpha: Decimal, scheme: str,
+) -> dict[str, ComputeTimes]:
+	"""Read a matched 240 ns model snapshot. ComputeTimes uses ns, the JSON uses s."""
+	data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+	config = _load_config(config_path)
+	topo = config["topology"]
+	required = {
+		"schema_version": 2, "source_case": config_path.parent.name,
+		"source_baseline": "clos", "data_volume_scheme": scheme, "t_mode": "actual",
+		"alpha_ttft": alpha, "alpha_tbt": alpha, "stage_forward_delay_ns": 240,
+	}
+	profile = {
+		"kind": "clos", "communication_model": "port-shared",
+		"port_scheduling": "ttft-priority", "include_local_traffic": False,
+		"num_frames": topo["num_frames"], "cards_per_frame": topo["cards_per_frame"],
+		"convergence_ratio": topo.get("convergence_ratio", "1:1"),
+		"link_effective_gbps": 300, "uplink_ports_per_frame": 512,
+	}
+	for block, expected in ((data, required), (data.get("calibration_topology", {}), profile)):
+		for key, value in expected.items():
+			if block.get(key) != value:
+				raise ValueError(f"{path}: mismatched {key}, expected {value!r}")
+	tasks = config["tasks"]
+	if set(data["tasks"]) != {t["name"] for t in tasks} or len(data["tasks"]) != len(tasks):
+		raise ValueError(f"{path}: task names do not match {config_path}")
+	result = {}
+	for task in tasks:
+		name = task["name"]
+		row = data["tasks"][name]
+		ttft, tbt, total = (Decimal(row[k]) for k in (
+			"ttft_compute_time_s", "tbt_compute_time_s", "total_compute_time_s",
+		))
+		if any(not t.is_finite() or t < 0 for t in (ttft, tbt, total)):
+			raise ValueError(f"{path}: invalid compute time for {name}")
+		if abs(ttft + (task["output_tokens"] - 1) * tbt - total) > Decimal("1e-12"):
+			raise ValueError(f"{path}: inconsistent compute total for {name}")
+		result[name] = ComputeTimes(ttft * NS_PER_SECOND, tbt * NS_PER_SECOND)
+	return result
+
+
+def effective_metrics(
+	model: ModelSpec, ttft_comm: Decimal, tbt_comm: Decimal, total_comm: Decimal,
+	compute: ComputeTimes,
+) -> tuple[float, float, float, float]:
+	"""Input times in ns. Return TTFT, first TBT, total in seconds and effective TPS."""
+	steps = model.output_tokens - 1
+	ttft = _ns_to_seconds(ttft_comm + compute.ttft_comp)
+	tbt = _ns_to_seconds(tbt_comm + compute.tbt_comp)
+	total = _ns_to_seconds(total_comm + compute.ttft_comp + steps * compute.tbt_comp)
+	ok = ttft <= model.ttft_limit_s and tbt <= model.tbt_limit_s and total > 0
+	return ttft, tbt, total, model.batch_size * model.output_tokens / total if ok else 0.0
+
+
 def compute_model_metrics(
 	times: StageTimes,
 	model: ModelSpec,
@@ -439,9 +498,11 @@ def compute_model_metrics(
 		ttft_comm = a_prefill
 		tbt_comm = f_step if scheme == "scheme1" else ka + f_step
 	t_comm = a_prefill + ka + f_step * decode_steps
-	gamma = (Decimal(1) - alpha) / alpha
-
-	if topology == "clos":
+	if clos_compute is None:
+		if topology != "clos":
+			raise ValueError(f"topology {topology!r} requires Clos compute times")
+		# Legacy directory analysis only. A supplied snapshot also applies to Clos.
+		gamma = (Decimal(1) - alpha) / alpha
 		ttft_comp = ttft_comm * gamma
 		remaining = t_comm - ttft_comm
 		tbt_comp = (
@@ -449,30 +510,10 @@ def compute_model_metrics(
 			if decode_steps > 0
 			else Decimal(0)
 		)
-		ttft_e2e = ttft_comm / alpha
-		tbt_e2e = tbt_comm / alpha
-		t_e2e = ttft_comm / alpha + remaining / alpha
-	else:
-		if clos_compute is None:
-			raise ValueError(
-				f"topology {topology!r} requires Clos compute times"
-			)
-		ttft_comp = clos_compute.ttft_comp
-		tbt_comp = clos_compute.tbt_comp
-		ttft_e2e = ttft_comm + ttft_comp
-		tbt_e2e = tbt_comm + tbt_comp
-		t_e2e = t_comm + ttft_comp + tbt_comp * decode_steps
-
-	ttft_e2e_s = _ns_to_seconds(ttft_e2e)
-	tbt_e2e_s = _ns_to_seconds(tbt_e2e)
-	t_e2e_s = _ns_to_seconds(t_e2e)
-	satisfies = (
-		ttft_e2e_s <= model.ttft_limit_s
-		and tbt_e2e_s <= model.tbt_limit_s
-		and t_e2e_s > 0.0
+		clos_compute = ComputeTimes(ttft_comp, tbt_comp)
+	ttft_e2e_s, tbt_e2e_s, t_e2e_s, tps = effective_metrics(
+		model, ttft_comm, tbt_comm, t_comm, clos_compute,
 	)
-	tokens = model.batch_size * model.output_tokens
-	tps = tokens / t_e2e_s if satisfies else 0.0
 	metrics = ModelMetrics(
 		kp_time_s=_ns_to_seconds(times.kp),
 		pk_time_s=_ns_to_seconds(times.pk),
@@ -481,14 +522,14 @@ def compute_model_metrics(
 		af_average_time_s=_ns_to_seconds(times.af_avg),
 		ttft_comm=_ns_to_seconds(ttft_comm),
 		tbt_comm=_ns_to_seconds(tbt_comm),
-		ttft_comp=_ns_to_seconds(ttft_comp),
-		tbt_comp=_ns_to_seconds(tbt_comp),
+		ttft_comp=_ns_to_seconds(clos_compute.ttft_comp),
+		tbt_comp=_ns_to_seconds(clos_compute.tbt_comp),
 		ttft_e2e=ttft_e2e_s,
 		tbt_e2e=tbt_e2e_s,
 		t_e2e=t_e2e_s,
 		tps=tps,
 	)
-	return metrics, ComputeTimes(ttft_comp=ttft_comp, tbt_comp=tbt_comp)
+	return metrics, clos_compute
 
 
 def collect_csv_durations(
@@ -703,11 +744,16 @@ def analyze_simulation_root(
 	config_clos_path: Path,
 	output_path: Path,
 	*,
+	compute_root: Path | None = None,
 	encoding: str = "utf-8-sig",
 	delimiter: str = ",",
 ) -> AnalysisResult:
 	if not root.is_dir():
 		raise FileNotFoundError(f"simulation root not found: {root}")
+	if compute_root is not None:
+		if _load_config(config_path) != _load_config(config_clos_path):
+			raise ValueError("matched snapshots require the same config for all topologies")
+		config_path = config_path.resolve()
 	if not output_path.parent.is_dir():
 		raise NotADirectoryError(
 			f"output directory not found: {output_path.parent}"
@@ -776,10 +822,15 @@ def analyze_simulation_root(
 					continue
 				csv_path = instance_dir / FLOW_CSV_NAME
 				if not csv_path.is_file():
+					if compute_root is not None:
+						raise FileNotFoundError(csv_path)
 					continue
 				ordered.append(topology)
 
 			clos_compute_by_model: dict[str, ComputeTimes] = {}
+			if compute_root is not None:
+				path = snapshot_path(compute_root, config_path.parent.name, alpha, scheme)
+				clos_compute_by_model = load_model_compute(path, config_path, alpha, scheme)
 			for topology in ordered:
 				instance_dir = topologies[topology]
 				csv_path = instance_dir / FLOW_CSV_NAME
@@ -797,12 +848,8 @@ def analyze_simulation_root(
 					collected.models, collected.durations
 				)
 				for model in collected.models:
-					clos_compute = (
-						None
-						if topology == "clos"
-						else clos_compute_by_model.get(model.model_name)
-					)
-					if topology != "clos" and clos_compute is None:
+					clos_compute = clos_compute_by_model.get(model.model_name)
+					if clos_compute is None and (topology != "clos" or compute_root is not None):
 						raise ValueError(
 							f"group {group!r} clos result has no model "
 							f"{model.model_name!r} for {topology}"
@@ -815,7 +862,7 @@ def analyze_simulation_root(
 						topology=topology,
 						clos_compute=clos_compute,
 					)
-					if topology == "clos":
+					if topology == "clos" and compute_root is None:
 						clos_compute_by_model[model.model_name] = computed
 					rows.append(
 						(
@@ -897,7 +944,11 @@ def main() -> None:
 	parser.add_argument(
 		"--config-clos",
 		type=Path,
-		help="task_config.json for clos (*_96NPU); required for a directory",
+		help="task_config.json for Clos (same as --config for matched snapshots)",
+	)
+	parser.add_argument(
+		"--compute-root", type=Path,
+		help="use run_sdt_final.py snapshots for all topologies, including Clos",
 	)
 	parser.add_argument(
 		"--output",
@@ -931,10 +982,13 @@ def main() -> None:
 			args.config,
 			args.config_clos,
 			output_path,
+			compute_root=args.compute_root,
 			encoding=args.encoding,
 			delimiter=args.delimiter,
 		)
 	else:
+		if args.compute_root is not None:
+			parser.error("--compute-root requires a simulation root directory")
 		result = analyze_csv(
 			args.input,
 			args.config,
